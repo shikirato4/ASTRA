@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "astra-astro"
+version = "0.1.0"
+description = "ASTRA — Plataforma astronómica de escritorio para procesamiento científico verificable."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+# Licencia del núcleo pendiente de definición formal según docs/ASTRA_MASTER_PLAN.md (sección 13).
+dependencies = [
+    "numpy>=1.24",
+    "PySide6>=6.6",
+    "tifffile>=2023.7",
+]
+
+[project.optional-dependencies]
+fits = [
+    "astropy>=6.0",
+]
+dev = [
+    "pytest>=8.0",
+]
+all = [
+    "astropy>=6.0",
+    "pytest>=8.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/shikirato4/ASTRA"
+Repository = "https://github.com/shikirato4/ASTRA"
+Issues = "https://github.com/shikirato4/ASTRA/issues"
+
+[project.scripts]
+astra = "astra_core.cli:main"
+astra-ui = "astra_ui.app:main"
+
+[tool.setuptools.packages.find]
+include = ["astra_core*", "astra_ui*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

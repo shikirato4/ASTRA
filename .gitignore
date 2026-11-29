@@ -1,0 +1,85 @@
+# === Python ===
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# === Entornos virtuales ===
+.venv/
+venv/
+ENV/
+env/
+env.bak/
+venv.bak/
+
+# === Caché y artefactos de pruebas / linters ===
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+*.cover
+*.py,cover
+.hypothesis/
+junit.xml
+
+# === IDEs y sistema operativo ===
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# === Datos astronómicos pesados (inmutables y fuera de Git) ===
+data/*
+!data/.gitkeep
+
+# === Salidas temporales de benchmarks ===
+benchmarks/results/*
+!benchmarks/results/.gitkeep
+
+# === Empaquetado y binarios de release (subir a GitHub Releases, nunca a Git) ===
+*.exe
+*.zip
+
+*.ser
+*.SER
+*.fits
+*.FITS
+*.fit
+*.FIT
+*.fts
+*.FTS
+*.xisf
+*.XISF
+*.tif
+*.TIF
+*.tiff
+*.TIFF
+*.avi
+*.AVI
