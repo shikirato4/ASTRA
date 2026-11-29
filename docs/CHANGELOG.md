@@ -4,6 +4,46 @@ Todos los cambios notables en **ASTRA** se documentan en este archivo.
 
 El formato está basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y este proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 
+## [0.2.0] - 2026-11-29 (Superresolución Drizzle, Mapas de Confianza y Revelado Científico Avanzado)
+
+### Añadido
+- **Motor Drizzle multiframe subpíxel (`astra_core/planetary/drizzle.py`):**
+  - Implementación determinista y vectorizada en NumPy del algoritmo clásico de Fruchter & Hook (2002) (`DrizzleAccumulator` y `drizzle_accumulate`), con factores `scale` de `1.0×`, `1.5×` y `2.0×` y `pixfrac` configurable en `(0.0, 1.0]` (por defecto `0.75`).
+  - Acumulación en streaming por franjas de filas de salida (`512` filas) en `float64` (`signal_sum`, `weight_map` y varianza temporal ponderada por algoritmo de Welford), compatible con parches locales/APs y estimador de memoria en vivo (`estimate_drizzle_memory_bytes`).
+  - Protección estricta contra huecos (`weight == 0`): marca los huecos con `0.0` en `weight_map` y `confidence_map` sin inventar señal; relleno opcional de vecindad 3×3 únicamente con `fill_holes=True` y constancia explícita en `.provenance.json`.
+- **Mapas de confianza y cobertura píxel a píxel (`compute_confidence_map`, `export_confidence_map`):**
+  - Mapa normalizado `[0.0, 1.0]` en `float32` derivado de cobertura efectiva respecto a la mediana y consistencia temporal robusta (`mediana + 2·MAD`).
+  - Exportación opcional a TIFF 16-bit escala de grises o PNG (16-bit escala de grises o mapa de calor científico 8-bit RGB en NumPy puro).
+- **Estimador de desplazamiento subpíxel FFT (`astra_core/planetary/align.py`):**
+  - Extensión compatible hacia atrás (`subpixel=False` por defecto) y `estimate_subpixel_phase_shift` con ventana Tukey + sustracción de mediana de bordes, correlación de fase y refinamiento DFT local (Guizar-Sicairos et al., 2008) (`< 0.02 px` de error en escenas con ruido).
+- **Integración opcional en el pipeline planetario (`astra_core/planetary/stack.py` y `astra_core/planetary/pipeline.py`):**
+  - Parámetros opcionales con valores seguros (`drizzle_scale=1.0`, `drizzle_pixfrac=0.75`, `drizzle_fill_holes=False`, `export_confidence_path=None`, `confidence_colormap="grayscale"`), preservando 100% la compatibilidad de `v0.1.0` y registrando métricas de Drizzle/confianza en `.provenance.json`.
+- **Apertura directa de apilados existentes (`astra_core/io/load.py` y `astra_ui/main_window.py`):**
+  - `load_stacked_image(path)` en modo estrictamente solo lectura para TIFF 8/16/32-bit y FITS 2D/3D preservando rango dinámico en `uint16`/`float32` con SHA-256 en streaming.
+  - Botón **`Abrir apilado (TIFF/FITS)...`** en Guided y Laboratory (con redirección automática si el usuario elige un `.ser`) para revelar y exportar directamente con nuevo `.provenance.json` trazado al SHA-256 del archivo fuente.
+- **Neutralización física de color por canal, Niveles completos y Auto-revelado determinista (`astra_core/planetary/develop.py`):**
+  - **Neutralización de color (`auto_neutralize_color`, `estimate_color_neutralization`, `apply_neutralize_color_inplace`):** detecta tanto cielo oscuro clásico como cielos con pedestal alto y meseta plana (`dark_mad < 0.08 * (p99 - p15)`, típico de RAW/PIPP), excluye bordes en `0`, resta el pedestal por canal anclando el cielo a `0.0`, calcula ganancias neutras `[0.10, 10.0]` con máscara escalonada y escalado anti-recorte (`p99 <= 0.98`).
+  - **Niveles científicos completos (`DevelopParams`):** añadidos `black_point` (`[0.0, 0.25]`), `white_point` (`[0.10, 1.00]`, valor neutro `1.00`, reescalado lineal `(img_norm - black_point) / max(white_point - black_point, 1e-4)` aplicado antes de Wavelets y `Luna Mineral`) y `gamma` (`[0.50, 2.00]`), todos registrados en `.provenance.json`.
+  - **`Luna Mineral` con máscara anti-cielo adaptativa (`_compute_mineral_sky_protection_mask`):** transición *smoothstep* relativa a la señal útil entre `max(3·σ_cielo, 0.04·ref_peak)` y `max(8·σ_cielo, 0.16·ref_peak)` tras `black_point`/`white_point`, preservando saturación mineral completa en mares lunares comprimidos mientras el cielo negro permanece 100% protegido.
+  - **`Auto-revelado` determinista (`suggest_develop_params`):** calibra wavelets según ruido MAD y SNR estructural, detecta dispersión RGB subpíxel (`> 0.25 px`), sugiere `black_point`, `white_point` conservador (`clip(p995_eff / 0.88, 0.12, 1.0)` cuando la señal post-neutralización queda bajo `0.70`), `gamma`, protección de altas luces y ganancias neutras RGB.
+- **Interfaz PySide6 60 FPS (`astra_ui/`):**
+  - Controles de **Superresolución (Drizzle)** en **ASTRA Guided** (`1.0× / 1.5× / 2.0×`) y **ASTRA Laboratory** (`pixfrac` `0.40–1.00` + `Rellenar huecos sin cobertura (3×3)`), con estimador y aviso ámbar de RAM en vivo (`> 2.0 GiB`).
+  - Nueva pestaña **`Mapa de confianza`** (`ConfidenceMapViewer`) con vista previa `≤1400 px` (mapa de calor científico o escala de grises), barra `0.0 → 1.0`, resumen de métricas y exportación en segundo plano a TIFF 16-bit o PNG.
+  - Visor **`Antes / Después`** con zoom por rueda, paneo sincronizado normalizado (`1.0×` ↔ `1.5×`/`2.0×`), alternancia `100% / Encajar`, modo **`Cortina (Antes ↔ Después)`** (*Swipe*) arrastrable a 60 FPS, casilla **`Balance de color neutro (quitar tinte)`**, deslizadores **Punto negro**, **Punto blanco** (`P. blanco:`), **Gamma**, diagnóstico en vivo (`BG · WB · mask · WP`) y **5 presets marcables** (`Crudo`, `Equilibrado`, `Máximo detalle`, `Luna Mineral`, `Auto-revelado`) que se desmarcan automáticamente ante cualquier ajuste manual.
+- **Pruebas científicas y benchmark (`tests/test_drizzle.py`, `tests/test_develop.py`, `tests/test_ui_smoke.py`, `benchmarks/benchmark_drizzle.py`):**
+  - 61 pruebas automatizadas cubriendo Drizzle `1.0×/1.5×/2.0×`, conservación fotométrica, mapas de confianza, neutralización de tintes RAW/PIPP y cielos de pedestal alto, `white_point`, máscara adaptativa de `Luna Mineral`, `suggest_develop_params`, carga round-trip TIFF/FITS, presets marcables, modo Cortina y cero recortes UI en `960×640`, `1280×800`, `1366×768` y `1920×1080`.
+
+### Cambiado
+- Versión promovida oficialmente a **`0.2.0`** en `pyproject.toml`, `astra_core/__init__.py`, `astra_ui/__init__.py` y `packaging/astra.spec` (incluyendo `astra_core.io.load`, `astra_core.planetary.drizzle` y `astra_core.planetary.pipeline` en `HIDDEN_IMPORTS`).
+- `tests/test_ui_smoke.py` valida `--version` dinámicamente contra `astra_core.__version__`.
+
+### Resultados medidos (`v0.2.0`)
+- **Suite automatizada (`pytest -W error`, `QT_QPA_PLATFORM=offscreen`):** `61 passed`, cero advertencias.
+- **Benchmark sintético de recuperación subpíxel (`128×128 → 256×256`, 16 frames 16-bit, `pixfrac=0.65`, ROI interior):**
+  - **Clásico `1.0×` + Bilineal `2.0×`:** PSNR `35.787 dB` | RMSE `1064.50 ADU` | MAE `667.26 ADU`.
+  - **Clásico `1.0×` + Bicúbico `2.0×`:** PSNR `36.251 dB` | RMSE `1009.12 ADU` | MAE `636.14 ADU`.
+  - **ASTRA `v0.2.0` Drizzle `2.0×` (streaming + FFT subpíxel):** PSNR **`39.540 dB`** (**`+3.289 dB`** vs bicúbico, **`+3.753 dB`** vs bilineal) | RMSE **`690.96 ADU`** (**`-31.5%`** vs bicúbico) | MAE **`446.46 ADU`** | Tiempo total `0.1056 s` (`0.0925 s` align+stack) | Pico RAM `11.37 MiB`.
+
 ## [0.1.0] - 2026-11-28 (First Public Release)
 
 ### Añadido

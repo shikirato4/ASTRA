@@ -11,6 +11,7 @@ from PySide6.QtCore import QThread, Signal
 
 from astra_core.io.ser import EndianMode, SerColorId, SerReader
 from astra_core.planetary.color import ColorBalanceMode
+from astra_core.planetary.drizzle import DEFAULT_DRIZZLE_PIXFRAC
 from astra_core.planetary.quality import PipelineCancelledError
 from astra_core.planetary.stack import (
     AlignmentMode,
@@ -35,6 +36,9 @@ class PipelineJobConfig:
     ap_overlap: float = 0.5
     color_balance: ColorBalanceMode = "none"
     color_gains: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    drizzle_scale: float = 1.0
+    drizzle_pixfrac: float = DEFAULT_DRIZZLE_PIXFRAC
+    drizzle_fill_holes: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +92,9 @@ class PipelineWorker(QThread):
                 ap_overlap=self._config.ap_overlap,
                 color_balance=self._config.color_balance,
                 color_gains=self._config.color_gains,
+                drizzle_scale=self._config.drizzle_scale,
+                drizzle_pixfrac=self._config.drizzle_pixfrac,
+                drizzle_fill_holes=self._config.drizzle_fill_holes,
                 progress_callback=self._on_progress,
                 cancel_check=self._is_cancelled,
             )

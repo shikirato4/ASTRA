@@ -48,10 +48,19 @@ from PySide6.QtWidgets import (
 )
 
 from astra_core import __version__ as ASTRA_VERSION
+from astra_core.io.load import load_stacked_image
 from astra_core.io.ser import SerColorId, SerError, SerHeader, SerReader
+from astra_core.planetary.drizzle import (
+    DEFAULT_DRIZZLE_PIXFRAC,
+    DrizzleMetrics,
+    compute_drizzle_output_shape,
+    estimate_drizzle_memory_bytes,
+)
 from astra_core.planetary.multipoint import recommend_ap_size
-from astra_ui.viewer import ComparisonViewer
+from astra_ui.viewer import ComparisonViewer, ConfidenceMapViewer
 from astra_ui.worker import PipelineJobConfig, PipelineOutcome, PipelineWorker
+
+_RAM_WARNING_THRESHOLD_BYTES = 2 * 1024 * 1024 * 1024  # 2.0 GiB
 
 DARK_STYLESHEET = """
 QMainWindow, QWidget {
@@ -159,13 +168,23 @@ QPushButton#modeBtn {
     background-color: #18212e;
     border: 1px solid #2b3a4e;
     color: #9eb0c7;
-    padding: 7px 16px;
+    padding: 6px 12px;
     font-weight: 600;
 }
 QPushButton#modeBtn:checked {
     background-color: #235390;
     border: 1px solid #4e97f5;
     color: #ffffff;
+}
+QPushButton[presetButton="true"]:checked {
+    background-color: #2b4162;
+    border: 1px solid #58a6ff;
+    color: #ffffff;
+    font-weight: 600;
+}
+QPushButton[presetButton="true"]:checked:hover {
+    background-color: #344e75;
+    border-color: #79b8ff;
 }
 QLineEdit, QComboBox, QDoubleSpinBox, QPlainTextEdit, QTreeWidget, QTableWidget {
     background-color: #101721;
@@ -333,6 +352,8 @@ class AstraMainWindow(QMainWindow):
         self._worker: PipelineWorker | None = None
         self._run_started_at: float | None = None
         self._last_outcome: PipelineOutcome | None = None
+        self._last_confidence_map: np.ndarray | None = None
+        self._last_drizzle_metrics: DrizzleMetrics | None = None
 
         self._elapsed_timer = QTimer(self)
         self._elapsed_timer.setInterval(100)
@@ -355,9 +376,10 @@ class AstraMainWindow(QMainWindow):
         # 1. Barra superior con marca y selector visible Guided / Laboratory
         top_bar = QFrame()
         top_bar.setObjectName("topBar")
+        self.top_bar = top_bar
         top_layout = QHBoxLayout(top_bar)
-        top_layout.setContentsMargins(16, 10, 16, 10)
-        top_layout.setSpacing(12)
+        top_layout.setContentsMargins(12, 8, 12, 8)
+        top_layout.setSpacing(10)
 
         brand_label = QLabel("ASTRA")
         brand_label.setObjectName("brandTitle")
@@ -370,9 +392,9 @@ class AstraMainWindow(QMainWindow):
         major_minor = ".".join(ASTRA_VERSION.split(".")[:2])
         subtitle = QLabel(f"Motor científico Planetaria / Lunar v{major_minor}")
         subtitle.setObjectName("mutedNotice")
-        top_layout.addWidget(subtitle)
-
-        top_layout.addStretch(1)
+        subtitle.setMinimumWidth(0)
+        subtitle.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        top_layout.addWidget(subtitle, 1)
 
         mode_label = QLabel("Modo:")
         mode_label.setObjectName("mutedNotice")
@@ -442,11 +464,13 @@ class AstraMainWindow(QMainWindow):
         self.left_scroll.setMinimumWidth(min_left_w)
         self.main_splitter.addWidget(self.left_scroll)
 
-        # Área derecha con pestañas: Comparación, Inspección SER + Calidad, Procedencia JSON
+        # Área derecha con pestañas: Comparación, Mapa de confianza, Inspección SER + Calidad, Procedencia JSON
         self.workspace_tabs = QTabWidget()
         self.viewer = ComparisonViewer()
         self.viewer.provenance_updated.connect(self._populate_provenance_views)
+        self.confidence_viewer = ConfidenceMapViewer()
         self.workspace_tabs.addTab(self.viewer, "Comparación Antes / Después")
+        self.workspace_tabs.addTab(self.confidence_viewer, "Mapa de confianza")
         self.workspace_tabs.addTab(self._build_inspector_tab(), "Inspección .SER y Calidad")
         self.workspace_tabs.addTab(self._build_provenance_tab(), "Procedencia científica (JSON)")
 
@@ -494,6 +518,13 @@ class AstraMainWindow(QMainWindow):
         self.guided_file_info.setWordWrap(True)
         self.guided_file_info.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         s1_layout.addWidget(self.guided_file_info)
+
+        self.guided_open_stack_btn = QPushButton("Abrir apilado (TIFF/FITS)...")
+        self.guided_open_stack_btn.setToolTip(
+            "Carga un apilado existente directamente en el visor de Revelado sin re-apilar."
+        )
+        self.guided_open_stack_btn.clicked.connect(self._browse_stacked_image)
+        s1_layout.addWidget(self.guided_open_stack_btn)
         layout.addWidget(step1)
 
         # Paso 2: Elegir preset documentado
@@ -541,6 +572,36 @@ class AstraMainWindow(QMainWindow):
         cb_note.setWordWrap(True)
         cb_note.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         s2_layout.addWidget(cb_note)
+
+        # Superresolución (Drizzle) compacta en Guided (pixfrac=0.75, fill_holes=False)
+        drizzle_row = QHBoxLayout()
+        drizzle_row.setSpacing(6)
+        drizzle_lbl = QLabel("Superresolución:")
+        drizzle_row.addWidget(drizzle_lbl)
+        self.guided_drizzle_combo = QComboBox()
+        self.guided_drizzle_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.guided_drizzle_combo.setMinimumContentsLength(10)
+        self.guided_drizzle_combo.setMinimumWidth(0)
+        self.guided_drizzle_combo.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
+        self.guided_drizzle_combo.addItem("1.0× (Nativo)", 1.0)
+        self.guided_drizzle_combo.addItem("1.5× (Drizzle)", 1.5)
+        self.guided_drizzle_combo.addItem("2.0× (Drizzle)", 2.0)
+        self.guided_drizzle_combo.currentIndexChanged.connect(self._on_guided_drizzle_changed)
+        drizzle_row.addWidget(self.guided_drizzle_combo, 1)
+        s2_layout.addLayout(drizzle_row)
+
+        self.guided_drizzle_ram_label = QLabel("")
+        self.guided_drizzle_ram_label.setObjectName("mutedNotice")
+        self.guided_drizzle_ram_label.setWordWrap(True)
+        self.guided_drizzle_ram_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
+        self.guided_drizzle_ram_label.setVisible(False)
+        s2_layout.addWidget(self.guided_drizzle_ram_label)
 
         # Ruta de salida derivada sugerida
         out_row = QHBoxLayout()
@@ -627,6 +688,13 @@ class AstraMainWindow(QMainWindow):
         self.lab_out_btn.clicked.connect(self._browse_output_file)
         out_row.addWidget(self.lab_out_btn)
         io_layout.addLayout(out_row)
+
+        self.lab_open_stack_btn = QPushButton("Abrir apilado (TIFF/FITS)...")
+        self.lab_open_stack_btn.setToolTip(
+            "Carga un apilado existente directamente en el visor de Revelado con trazabilidad SHA-256."
+        )
+        self.lab_open_stack_btn.clicked.connect(self._browse_stacked_image)
+        io_layout.addWidget(self.lab_open_stack_btn)
         layout.addWidget(io_card)
 
         # Parámetros completos
@@ -732,8 +800,44 @@ class AstraMainWindow(QMainWindow):
             gains_row.addWidget(spin, 1)
         params_layout.addRow("Ganancias:", gains_row)
 
+        # Controles Drizzle en Laboratory
+        self.lab_drizzle_combo = _make_compact_combo()
+        self.lab_drizzle_combo.addItem("1.0× (Nativo)", 1.0)
+        self.lab_drizzle_combo.addItem("1.5× (Drizzle)", 1.5)
+        self.lab_drizzle_combo.addItem("2.0× (Drizzle)", 2.0)
+        self.lab_drizzle_combo.currentIndexChanged.connect(self._on_lab_drizzle_changed)
+        params_layout.addRow("Drizzle:", self.lab_drizzle_combo)
+
+        self.lab_pixfrac_spin = QDoubleSpinBox()
+        self.lab_pixfrac_spin.setRange(0.40, 1.00)
+        self.lab_pixfrac_spin.setDecimals(2)
+        self.lab_pixfrac_spin.setSingleStep(0.05)
+        self.lab_pixfrac_spin.setValue(DEFAULT_DRIZZLE_PIXFRAC)
+        self.lab_pixfrac_spin.setToolTip(
+            "Fracción de reducción de gota Drizzle (Fruchter & Hook, 2002). Recomendado: 0.70–0.80."
+        )
+        params_layout.addRow("pixfrac:", self.lab_pixfrac_spin)
+
+        self.lab_fill_holes_cb = QCheckBox("Rellenar huecos sin cobertura (3×3)")
+        self.lab_fill_holes_cb.setChecked(False)
+        self.lab_fill_holes_cb.setToolTip(
+            "Si se activa, los píxeles con weight=0 se interpolan con vecinos 3×3 válidos, "
+            "manteniendo confidence_map=0.0 y registrando holes_filled en .provenance.json."
+        )
+        params_layout.addRow(self.lab_fill_holes_cb)
+
+        self.lab_drizzle_ram_label = QLabel("")
+        self.lab_drizzle_ram_label.setObjectName("mutedNotice")
+        self.lab_drizzle_ram_label.setWordWrap(True)
+        self.lab_drizzle_ram_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
+        self.lab_drizzle_ram_label.setVisible(False)
+        params_layout.addRow(self.lab_drizzle_ram_label)
+
         self._on_align_mode_changed()
         self._on_color_balance_changed()
+        self._on_lab_drizzle_changed()
 
         self.lab_run_btn = QPushButton("Ejecutar pipeline")
         self.lab_run_btn.setObjectName("primaryBtn")
@@ -911,6 +1015,54 @@ class AstraMainWindow(QMainWindow):
     def _apply_suggested_ap_size(self) -> None:
         self.ap_size_spin.setValue(self._suggested_ap_size)
 
+    def _on_guided_drizzle_changed(self) -> None:
+        self._update_drizzle_ram_estimate()
+
+    def _on_lab_drizzle_changed(self) -> None:
+        scale = float(self.lab_drizzle_combo.currentData() or 1.0)
+        drizzle_on = scale > 1.0
+        self.lab_pixfrac_spin.setEnabled(drizzle_on)
+        self.lab_fill_holes_cb.setEnabled(drizzle_on)
+        self._update_drizzle_ram_estimate()
+
+    def _format_drizzle_ram_notice(self, frame_shape: tuple[int, ...], scale: float) -> tuple[str, bool]:
+        """Devuelve ``(texto, supera_umbral_2gib)`` usando ``astra_core``."""
+        out_shape = compute_drizzle_output_shape(frame_shape, scale)
+        est_bytes = estimate_drizzle_memory_bytes(frame_shape, scale)
+        h_out, w_out = out_shape[:2]
+        if est_bytes >= 1024**3:
+            ram_str = f"~{est_bytes / (1024.0**3):.2f} GiB RAM"
+        else:
+            ram_str = f"~{est_bytes / (1024.0**2):.1f} MiB RAM"
+        is_high = est_bytes > _RAM_WARNING_THRESHOLD_BYTES
+        if is_high:
+            return (
+                f"{w_out}×{h_out} px · {ram_str} — Aviso: supera 2.0 GiB; "
+                "se recomienda 1.5× o verificar RAM disponible antes de procesar.",
+                True,
+            )
+        return (f"Salida estimada: {w_out}×{h_out} px · {ram_str}.", False)
+
+    def _apply_ram_label(self, label: QLabel, scale: float) -> None:
+        if self._header is None or scale <= 1.0:
+            label.clear()
+            label.setVisible(False)
+            return
+        text, is_warning = self._format_drizzle_ram_notice(self._header.frame_shape, scale)
+        label.setText(text)
+        label.setObjectName("warningNotice" if is_warning else "mutedNotice")
+        label.style().unpolish(label)
+        label.style().polish(label)
+        label.setVisible(True)
+
+    def _update_drizzle_ram_estimate(self) -> None:
+        if hasattr(self, "guided_drizzle_ram_label"):
+            g_scale = float(self.guided_drizzle_combo.currentData() or 1.0)
+            self._apply_ram_label(self.guided_drizzle_ram_label, g_scale)
+        if hasattr(self, "lab_drizzle_ram_label"):
+            l_scale = float(self.lab_drizzle_combo.currentData() or 1.0)
+            self._apply_ram_label(self.lab_drizzle_ram_label, l_scale)
+
     # --- Carga e inspección de .SER ---
 
     def _browse_ser_file(self) -> None:
@@ -922,6 +1074,42 @@ class AstraMainWindow(QMainWindow):
         )
         if selected:
             self.load_ser_file(Path(selected))
+
+    def _browse_stacked_image(self) -> None:
+        selected, _ = QFileDialog.getOpenFileName(
+            self,
+            "Abrir imagen apilada (TIFF / FITS)",
+            str(self._ser_path.parent) if self._ser_path else "",
+            "Imágenes apiladas (*.tif *.tiff *.fit *.fits);;Capturas SER (*.ser *.SER);;Todos los archivos (*)",
+        )
+        if selected:
+            self.load_stacked_image_file(Path(selected))
+
+    def load_stacked_image_file(self, image_path: Path | str) -> bool:
+        """Carga un apilado previo (TIFF/FITS) en Revelado; redirige automáticamente si es ``.SER``."""
+        path = Path(image_path)
+        if path.suffix.lower() == ".ser":
+            ok = self.load_ser_file(path)
+            if ok:
+                self.status_detail_label.setText(
+                    f"Captura .SER detectada y cargada en el pipeline: {path.name}"
+                )
+            return ok
+
+        try:
+            loaded = load_stacked_image(path)
+        except Exception as exc:
+            QMessageBox.critical(self, "Error al abrir imagen apilada", str(exc))
+            return False
+
+        prov = self.viewer.set_loaded_stacked_image(loaded)
+        self._populate_provenance_views(prov.to_json())
+        self.confidence_viewer.clear()
+        self.workspace_tabs.setCurrentIndex(0)
+        self.status_detail_label.setText(
+            f"Apilado cargado para revelado: {path.name} ({loaded.image.shape[1]}×{loaded.image.shape[0]} px)"
+        )
+        return True
 
     def _browse_output_file(self) -> None:
         fmt = self.format_combo.currentData() if self._current_mode == self.MODE_LABORATORY else "tiff"
@@ -979,6 +1167,7 @@ class AstraMainWindow(QMainWindow):
         else:
             self.endian_warning_banner.clear()
             self.endian_warning_banner.setVisible(False)
+        self._update_drizzle_ram_estimate()
         return True
 
     def load_ser_file(self, ser_path: Path | str) -> bool:
@@ -1073,6 +1262,9 @@ class AstraMainWindow(QMainWindow):
                     "auto_neutral" if self.guided_color_balance_cb.isChecked() else "none"
                 ),
                 color_gains=(1.0, 1.0, 1.0),
+                drizzle_scale=float(self.guided_drizzle_combo.currentData() or 1.0),
+                drizzle_pixfrac=DEFAULT_DRIZZLE_PIXFRAC,
+                drizzle_fill_holes=False,
             )
 
         return PipelineJobConfig(
@@ -1092,6 +1284,9 @@ class AstraMainWindow(QMainWindow):
                 float(self.gain_g_spin.value()),
                 float(self.gain_b_spin.value()),
             ),
+            drizzle_scale=float(self.lab_drizzle_combo.currentData() or 1.0),
+            drizzle_pixfrac=float(self.lab_pixfrac_spin.value()),
+            drizzle_fill_holes=bool(self.lab_fill_holes_cb.isChecked()),
         )
 
     def _start_pipeline(self) -> None:
@@ -1154,6 +1349,8 @@ class AstraMainWindow(QMainWindow):
         self._last_outcome = outcome
 
         result = outcome.result
+        self._last_confidence_map = result.confidence_map
+        self._last_drizzle_metrics = result.drizzle_metrics
         self.progress_bar.setValue(100)
         self.stage_label.setText("Completado")
         self.status_detail_label.setText(
@@ -1166,6 +1363,12 @@ class AstraMainWindow(QMainWindow):
             result,
             before_is_bgr=(outcome.color_id is SerColorId.BGR),
             after_is_bgr=False,
+        )
+        self.confidence_viewer.set_confidence_data(
+            result.confidence_map,
+            result.drizzle_metrics,
+            source_path=Path(result.provenance.input_path),
+            stack_output_path=result.output_path,
         )
         if result.endianness_warning:
             self.endian_warning_banner.setText(result.endianness_warning)
@@ -1225,7 +1428,12 @@ class AstraMainWindow(QMainWindow):
                 else ("Seleccionado" if item.frame_index in selected_set else "Descartado")
             )
             shift = result.shifts.get(item.frame_index)
-            shift_text = f"({shift.dy:+d}, {shift.dx:+d}) px" if shift is not None else "—"
+            if shift is None:
+                shift_text = "—"
+            elif isinstance(shift.dy, float) or isinstance(shift.dx, float):
+                shift_text = f"({shift.dy:+.2f}, {shift.dx:+.2f}) px"
+            else:
+                shift_text = f"({shift.dy:+d}, {shift.dx:+d}) px"
             self.quality_table.setItem(row_idx, 0, QTableWidgetItem(str(item.frame_index)))
             self.quality_table.setItem(row_idx, 1, QTableWidgetItem(f"{item.score:.2f}"))
             self.quality_table.setItem(row_idx, 2, QTableWidgetItem(status))

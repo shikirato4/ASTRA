@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "astra-astro"
-version = "0.1.0"
+version = "0.2.0"
 description = "ASTRA — Plataforma astronómica de escritorio para procesamiento científico verificable."
 readme = "README.md"
 license = { file = "LICENSE" }

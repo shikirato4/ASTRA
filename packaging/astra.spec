@@ -62,13 +62,16 @@ EXCLUDES = [
 HIDDEN_IMPORTS = [
     "astra_core",
     "astra_core.io.ser",
+    "astra_core.io.load",
     "astra_core.io.export",
     "astra_core.planetary.quality",
     "astra_core.planetary.align",
     "astra_core.planetary.multipoint",
+    "astra_core.planetary.drizzle",
     "astra_core.planetary.color",
     "astra_core.planetary.develop",
     "astra_core.planetary.stack",
+    "astra_core.planetary.pipeline",
     "astra_core.provenance.record",
     "tifffile",
 ]

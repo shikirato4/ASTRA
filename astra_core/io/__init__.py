@@ -7,6 +7,11 @@ from astra_core.io.export import (
     normalize_channel_order_to_rgb,
     validate_derived_output_path,
 )
+from astra_core.io.load import (
+    SUPPORTED_STACKED_EXTENSIONS,
+    LoadedStackedImage,
+    load_stacked_image,
+)
 from astra_core.io.ser import (
     SER_FILE_ID,
     SER_HEADER_SIZE,
@@ -23,8 +28,10 @@ from astra_core.io.ser import (
 
 __all__ = [
     "EndianMode",
+    "LoadedStackedImage",
     "SER_FILE_ID",
     "SER_HEADER_SIZE",
+    "SUPPORTED_STACKED_EXTENSIONS",
     "SerColorId",
     "SerError",
     "SerFormatError",
@@ -35,6 +42,7 @@ __all__ = [
     "export_fits",
     "export_png",
     "export_tiff",
+    "load_stacked_image",
     "normalize_channel_order_to_rgb",
     "ser_ticks_to_datetime",
     "validate_derived_output_path",

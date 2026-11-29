@@ -8,8 +8,8 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QImage, QPixmap
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRunnable, Qt, QThreadPool, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -31,8 +31,20 @@ from PySide6.QtWidgets import (
 
 from astra_core import __version__ as ASTRA_VERSION
 from astra_core.io.export import export_fits, export_png, export_tiff
-from astra_core.planetary.develop import DevelopResult, develop_planetary_image
+from astra_core.io.load import LoadedStackedImage
+from astra_core.planetary.develop import (
+    DevelopResult,
+    develop_planetary_image,
+    suggest_develop_params,
+)
+from astra_core.planetary.drizzle import (
+    ConfidenceColormap,
+    DrizzleMetrics,
+    export_confidence_map,
+    render_confidence_heatmap,
+)
 from astra_core.planetary.stack import PlanetaryPipelineResult
+from astra_core.provenance.record import ProvenanceRecord
 
 PREVIEW_MAX_DIM = 1400
 
@@ -121,7 +133,7 @@ def array_to_display_pixmap(
 
 
 class _PreviewWorkerSignals(QObject):
-    finished = Signal(int, object, object, object, object)
+    finished = Signal(int, object, object, object, object, object)
     failed = Signal(int, str)
 
 
@@ -137,6 +149,7 @@ class _PreviewDevelopTask(QRunnable):
         run_rgb_align: bool,
         cached_rgb_shifts: dict[str, dict[str, int | float]] | None,
         params: dict[str, Any],
+        max_value: float | None,
         auto_stretch: bool,
         is_bgr: bool,
     ) -> None:
@@ -147,6 +160,7 @@ class _PreviewDevelopTask(QRunnable):
         self._run_rgb_align = run_rgb_align
         self._cached_rgb_shifts = cached_rgb_shifts
         self._params = params
+        self._max_value = max_value
         self._auto_stretch = auto_stretch
         self._is_bgr = is_bgr
         self.signals = _PreviewWorkerSignals()
@@ -167,6 +181,7 @@ class _PreviewDevelopTask(QRunnable):
                     detail_strength=0.0,
                     mineral_saturation=1.0,
                     highlight_protection=0.0,
+                    max_value=self._max_value,
                     output_dtype=np.float32,
                 )
                 rgb_aligned_cache = aligned_res.image
@@ -177,20 +192,36 @@ class _PreviewDevelopTask(QRunnable):
                 return
 
             has_tonal = (
-                self._params["detail_strength"] > 0.0
+                bool(self._params.get("auto_neutralize_color", False))
+                or self._params["detail_strength"] > 0.0
                 or abs(self._params["mineral_saturation"] - 1.0) > 1e-6
+                or self._params.get("black_point", 0.0) > 0.0
+                or self._params.get("white_point", 1.0) < 1.0
+                or abs(self._params.get("gamma", 1.0) - 1.0) > 1e-6
                 or self._params["highlight_protection"] > 0.0
+                or any(
+                    abs(float(g) - 1.0) > 1e-6
+                    for g in self._params.get("color_gains", (1.0, 1.0, 1.0))
+                )
             )
+            applied_meta: dict[str, Any] = {}
             if has_tonal:
                 dev = develop_planetary_image(
                     work_base,
                     rgb_align=False,
+                    auto_neutralize_color=bool(self._params.get("auto_neutralize_color", False)),
                     detail_strength=self._params["detail_strength"],
                     mineral_saturation=self._params["mineral_saturation"],
+                    black_point=self._params.get("black_point", 0.0),
+                    white_point=self._params.get("white_point", 1.0),
+                    gamma=self._params.get("gamma", 1.0),
                     highlight_protection=self._params["highlight_protection"],
+                    color_gains=tuple(self._params.get("color_gains", (1.0, 1.0, 1.0))),
+                    max_value=self._max_value,
                     output_dtype=np.float32,
                 )
                 display_arr = dev.image
+                applied_meta = dev.parameters
             else:
                 display_arr = work_base
 
@@ -208,6 +239,7 @@ class _PreviewDevelopTask(QRunnable):
                 rgb_aligned_cache,
                 rgb_shifts,
                 self._params,
+                applied_meta,
             )
         except Exception as exc:  # pragma: no cover
             self.signals.failed.emit(self._request_id, str(exc))
@@ -224,16 +256,18 @@ class _FullResExportTask(QRunnable):
     def __init__(
         self,
         raw_image: np.ndarray,
-        result: PlanetaryPipelineResult,
+        provenance: ProvenanceRecord,
         out_path: Path,
         selected_filter: str,
         *,
+        keep_percent: float | None = None,
         develop_active: bool,
         develop_params: dict[str, Any],
     ) -> None:
         super().__init__()
         self._raw_image = raw_image
-        self._result = result
+        self._provenance = provenance
+        self._keep_percent = keep_percent
         self._out_path = out_path
         self._selected_filter = selected_filter
         self._develop_active = develop_active
@@ -242,7 +276,7 @@ class _FullResExportTask(QRunnable):
 
     def run(self) -> None:
         try:
-            source_ser = Path(self._result.provenance.input_path)
+            source_path = Path(self._provenance.input_path)
             if self._develop_active:
                 full_dev: DevelopResult | None = develop_planetary_image(
                     self._raw_image,
@@ -255,7 +289,7 @@ class _FullResExportTask(QRunnable):
                 export_array = self._raw_image
 
             input_depth = int(
-                self._result.provenance.input_metadata.get("pixel_depth_per_plane", 16)
+                self._provenance.input_metadata.get("pixel_depth_per_plane", 16)
             )
             out_path = self._out_path
             suffix = out_path.suffix.lower()
@@ -268,7 +302,7 @@ class _FullResExportTask(QRunnable):
                     out_path,
                     bit_depth=8,
                     input_bit_depth=input_depth,
-                    source_path=source_ser,
+                    source_path=source_path,
                 )
                 export_algo = "export_png"
             elif suffix in (".fits", ".fit") or "FITS" in self._selected_filter:
@@ -279,10 +313,10 @@ class _FullResExportTask(QRunnable):
                     out_path,
                     bit_depth=32,
                     input_bit_depth=input_depth,
-                    source_path=source_ser,
-                    algorithm="planetary_develop_v0.1",
-                    keep_percent=self._result.selection.keep_percent,
-                    source_sha256=self._result.provenance.input_sha256,
+                    source_path=source_path,
+                    algorithm="planetary_develop_v0.2",
+                    keep_percent=self._keep_percent,
+                    source_sha256=self._provenance.input_sha256,
                 )
                 export_algo = "export_fits"
             else:
@@ -293,12 +327,12 @@ class _FullResExportTask(QRunnable):
                     out_path,
                     bit_depth=16,
                     input_bit_depth=input_depth,
-                    source_path=source_ser,
+                    source_path=source_path,
                     metadata={"developed": full_dev is not None},
                 )
                 export_algo = "export_tiff"
 
-            prov_copy = copy.deepcopy(self._result.provenance)
+            prov_copy = copy.deepcopy(self._provenance)
             if full_dev is not None:
                 prov_copy.add_operation(
                     algorithm="planetary_develop",
@@ -319,7 +353,10 @@ class _FullResExportTask(QRunnable):
 
 
 class _ImagePane(QFrame):
-    """Panel desplazable con escalado rápido inmediato y pase final suave sobre QPixmap cacheado."""
+    """Panel desplazable 60 FPS con zoom por rueda y paneo sincronizado (clic y arrastrar)."""
+
+    wheel_zoom_requested = Signal(float)
+    pan_fraction_changed = Signal(float, float)
 
     def __init__(self, title: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -327,6 +364,10 @@ class _ImagePane(QFrame):
         self._pixmap: QPixmap | None = None
         self._zoom_factor = 1.0
         self._fit_to_view = True
+        self._empty_text = "Sin imagen cargada"
+        self._dragging = False
+        self._drag_last_pos = QPoint()
+        self._syncing_pan = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
@@ -344,7 +385,10 @@ class _ImagePane(QFrame):
         self._scroll.setWidgetResizable(True)
         self._scroll.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._scroll.setWidget(self._image_label)
-        self._scroll.setMinimumHeight(180)
+        self._scroll.setMinimumHeight(160)
+        self._scroll.viewport().installEventFilter(self)
+        self._scroll.horizontalScrollBar().valueChanged.connect(self._on_scrollbar_moved)
+        self._scroll.verticalScrollBar().valueChanged.connect(self._on_scrollbar_moved)
         layout.addWidget(self._scroll, 1)
 
     @property
@@ -353,6 +397,80 @@ class _ImagePane(QFrame):
         if pm is None or pm.isNull():
             return (0, 0)
         return (pm.width(), pm.height())
+
+    def set_title(self, title: str) -> None:
+        self._title_label.setText(title)
+
+    def set_empty_text(self, text: str) -> None:
+        self._empty_text = text
+        if self._pixmap is None or self._pixmap.isNull():
+            self._image_label.setText(text)
+
+    def get_pan_fraction(self) -> tuple[float, float]:
+        """Devuelve el centro visible normalizado ``(fx, fy)`` en ``[0.0, 1.0]``."""
+        hbar = self._scroll.horizontalScrollBar()
+        vbar = self._scroll.verticalScrollBar()
+        fx = (hbar.value() / hbar.maximum()) if hbar.maximum() > 0 else 0.5
+        fy = (vbar.value() / vbar.maximum()) if vbar.maximum() > 0 else 0.5
+        return (float(np.clip(fx, 0.0, 1.0)), float(np.clip(fy, 0.0, 1.0)))
+
+    def set_pan_fraction(self, fx: float, fy: float) -> None:
+        """Aplica una posición normalizada ``(fx, fy)`` sin disparar bucle de señales."""
+        hbar = self._scroll.horizontalScrollBar()
+        vbar = self._scroll.verticalScrollBar()
+        self._syncing_pan = True
+        try:
+            if hbar.maximum() > 0:
+                hbar.setValue(int(round(np.clip(fx, 0.0, 1.0) * hbar.maximum())))
+            if vbar.maximum() > 0:
+                vbar.setValue(int(round(np.clip(fy, 0.0, 1.0) * vbar.maximum())))
+        finally:
+            self._syncing_pan = False
+
+    def _on_scrollbar_moved(self, _value: int) -> None:
+        if self._syncing_pan or self._fit_to_view:
+            return
+        fx, fy = self.get_pan_fraction()
+        self.pan_fraction_changed.emit(fx, fy)
+
+    def eventFilter(self, obj, event) -> bool:
+        if obj is self._scroll.viewport():
+            etype = event.type()
+            if etype == QEvent.Type.Wheel:
+                delta = event.angleDelta().y()
+                if delta != 0:
+                    self.wheel_zoom_requested.emit(1.25 if delta > 0 else 0.8)
+                    return True
+            elif etype == QEvent.Type.MouseButtonPress:
+                if event.button() == Qt.MouseButton.LeftButton and not self._fit_to_view:
+                    self._dragging = True
+                    self._drag_last_pos = event.position().toPoint()
+                    self._scroll.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
+                    return True
+            elif etype == QEvent.Type.MouseMove and self._dragging:
+                cur_pos = event.position().toPoint()
+                delta = cur_pos - self._drag_last_pos
+                self._drag_last_pos = cur_pos
+                hbar = self._scroll.horizontalScrollBar()
+                vbar = self._scroll.verticalScrollBar()
+                self._syncing_pan = True
+                try:
+                    hbar.setValue(hbar.value() - delta.x())
+                    vbar.setValue(vbar.value() - delta.y())
+                finally:
+                    self._syncing_pan = False
+                fx, fy = self.get_pan_fraction()
+                self.pan_fraction_changed.emit(fx, fy)
+                return True
+            elif etype == QEvent.Type.MouseButtonRelease and self._dragging:
+                self._dragging = False
+                self._scroll.viewport().setCursor(
+                    Qt.CursorShape.ArrowCursor
+                    if self._fit_to_view
+                    else Qt.CursorShape.OpenHandCursor
+                )
+                return True
+        return super().eventFilter(obj, event)
 
     def set_pixmap(
         self,
@@ -372,11 +490,15 @@ class _ImagePane(QFrame):
         fit_to_view: bool,
         smooth: bool = False,
     ) -> None:
+        prev_fx, prev_fy = self.get_pan_fraction()
         self._zoom_factor = zoom_factor
         self._fit_to_view = fit_to_view
+        self._scroll.viewport().setCursor(
+            Qt.CursorShape.ArrowCursor if fit_to_view else Qt.CursorShape.OpenHandCursor
+        )
         if self._pixmap is None or self._pixmap.isNull():
             self._image_label.setPixmap(QPixmap())
-            self._image_label.setText("Sin imagen cargada")
+            self._image_label.setText(self._empty_text)
             return
 
         self._image_label.setText("")
@@ -406,6 +528,7 @@ class _ImagePane(QFrame):
                 mode,
             )
             self._image_label.setPixmap(scaled)
+            self.set_pan_fraction(prev_fx, prev_fy)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -413,10 +536,182 @@ class _ImagePane(QFrame):
             self.update_zoom(self._zoom_factor, fit_to_view=True, smooth=False)
 
 
+class _SwipeCanvas(QWidget):
+    """Lienzo interactivo 60 FPS para comparación tipo cortina (Antes ↔ Después)."""
+
+    split_changed = Signal(float)
+    wheel_zoom_requested = Signal(float)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._before_pm: QPixmap | None = None
+        self._after_pm: QPixmap | None = None
+        self._split_ratio = 0.5
+        self._dragging_split = False
+        self._zoom = 1.0
+        self._fit_to_view = True
+        self.setMinimumHeight(160)
+        self.setCursor(Qt.CursorShape.SplitHCursor)
+        self.setMouseTracking(True)
+
+    @property
+    def split_ratio(self) -> float:
+        return self._split_ratio
+
+    def set_split_ratio(self, ratio: float) -> None:
+        clamped = float(np.clip(ratio, 0.0, 1.0))
+        if abs(clamped - self._split_ratio) > 1e-6:
+            self._split_ratio = clamped
+            self.split_changed.emit(clamped)
+            self.update()
+
+    def set_pixmaps(
+        self,
+        before_pm: QPixmap | None,
+        after_pm: QPixmap | None,
+        *,
+        zoom: float = 1.0,
+        fit_to_view: bool = True,
+    ) -> None:
+        self._before_pm = before_pm
+        self._after_pm = after_pm
+        self._zoom = zoom
+        self._fit_to_view = fit_to_view
+        self.update()
+
+    def _compute_target_rect(self) -> QRect:
+        ref_pm = self._after_pm if (self._after_pm is not None and not self._after_pm.isNull()) else self._before_pm
+        if ref_pm is None or ref_pm.isNull():
+            return QRect()
+        cw = max(1, self.width() - 12)
+        ch = max(1, self.height() - 12)
+        if self._fit_to_view:
+            scale = min(cw / max(1, ref_pm.width()), ch / max(1, ref_pm.height()))
+        else:
+            scale = self._zoom
+        tw = max(1, int(round(ref_pm.width() * scale)))
+        th = max(1, int(round(ref_pm.height() * scale)))
+        x0 = (self.width() - tw) // 2
+        y0 = (self.height() - th) // 2
+        return QRect(x0, y0, tw, th)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#090d12"))
+        target = self._compute_target_rect()
+        if target.isEmpty():
+            painter.setPen(QColor("#6d7f96"))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Sin imagen cargada")
+            return
+
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        split_x = target.left() + int(round(target.width() * self._split_ratio))
+
+        # Derecha: Después
+        if self._after_pm is not None and not self._after_pm.isNull():
+            painter.save()
+            painter.setClipRect(QRect(split_x, target.top(), target.right() - split_x + 1, target.height()))
+            painter.drawPixmap(target, self._after_pm)
+            painter.restore()
+
+        # Izquierda: Antes (alineado al mismo target rect incluso si 1.0x vs Drizzle 2.0x)
+        if self._before_pm is not None and not self._before_pm.isNull():
+            painter.save()
+            painter.setClipRect(QRect(target.left(), target.top(), max(0, split_x - target.left()), target.height()))
+            painter.drawPixmap(target, self._before_pm)
+            painter.restore()
+
+        # Línea divisoria y tirador central
+        pen = QPen(QColor("#7cc0ff"), 2)
+        painter.setPen(pen)
+        painter.drawLine(split_x, target.top(), split_x, target.bottom())
+
+        cy = target.center().y()
+        handle_rect = QRect(split_x - 14, cy - 14, 28, 28)
+        painter.setBrush(QColor(22, 30, 42, 220))
+        painter.drawEllipse(handle_rect)
+        painter.setPen(QColor("#e6edf3"))
+        painter.drawText(handle_rect, Qt.AlignmentFlag.AlignCenter, "◄►")
+
+        # Etiquetas discretas Antes / Después
+        painter.setPen(QColor("#e6edf3"))
+        badge_l = QRect(target.left() + 8, target.top() + 8, 62, 20)
+        badge_r = QRect(target.right() - 78, target.top() + 8, 70, 20)
+        painter.fillRect(badge_l, QColor(9, 13, 18, 175))
+        painter.fillRect(badge_r, QColor(9, 13, 18, 175))
+        painter.drawText(badge_l, Qt.AlignmentFlag.AlignCenter, "Antes")
+        painter.drawText(badge_r, Qt.AlignmentFlag.AlignCenter, "Después")
+
+    def _update_split_from_x(self, x_pos: float) -> None:
+        target = self._compute_target_rect()
+        if target.width() <= 0:
+            return
+        self.set_split_ratio((x_pos - target.left()) / float(target.width()))
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging_split = True
+            self._update_split_from_x(event.position().x())
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._dragging_split:
+            self._update_split_from_x(event.position().x())
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._dragging_split:
+            self._dragging_split = False
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def wheelEvent(self, event) -> None:
+        delta = event.angleDelta().y()
+        if delta != 0:
+            self.wheel_zoom_requested.emit(1.25 if delta > 0 else 0.8)
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+
+class _SwipeImagePane(QFrame):
+    """Contenedor con título para el lienzo de comparación tipo Cortina (Swipe)."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("cardFrame")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(6)
+
+        self._title_label = QLabel("Cortina interactiva — Arrastra para comparar Antes ↔ Después")
+        self._title_label.setObjectName("paneTitle")
+        layout.addWidget(self._title_label)
+
+        self.canvas = _SwipeCanvas()
+        layout.addWidget(self.canvas, 1)
+
+    def set_pixmaps(
+        self,
+        before_pm: QPixmap | None,
+        after_pm: QPixmap | None,
+        *,
+        zoom: float = 1.0,
+        fit_to_view: bool = True,
+    ) -> None:
+        self.canvas.set_pixmaps(before_pm, after_pm, zoom=zoom, fit_to_view=fit_to_view)
+
+
 class ComparisonViewer(QWidget):
     """Visor responsivo Antes / Después con vista previa 1400 px en hilo secundario y exportación completa."""
 
     VIEW_SIDE_BY_SIDE = "side_by_side"
+    VIEW_SWIPE = "swipe"
     VIEW_BEFORE = "before"
     VIEW_AFTER = "after"
 
@@ -430,10 +725,15 @@ class ComparisonViewer(QWidget):
         self._after_preview_base: np.ndarray | None = None
         self._after_preview_rgb_aligned: np.ndarray | None = None
         self._cached_rgb_align_shifts: dict[str, dict[str, int | float]] | None = None
+        self._auto_color_gains: tuple[float, float, float] = (1.0, 1.0, 1.0)
+        self._last_auto_diagnostics: dict[str, Any] | None = None
+        self._image_max_value: float | None = None
 
         self._before_pixmap_cached: QPixmap | None = None
         self._after_pixmap_cached: QPixmap | None = None
         self._result: PlanetaryPipelineResult | None = None
+        self._loaded_provenance: ProvenanceRecord | None = None
+        self._loaded_stack_path: Path | None = None
         self._before_is_bgr = False
         self._after_is_bgr = False
         self._zoom = 1.0
@@ -457,58 +757,69 @@ class ComparisonViewer(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(8)
 
-        # Barra superior de controles del visor
+        # Barra superior de controles del visor (compacta para evitar recortes en 1280x800 y 1366x768)
         controls = QHBoxLayout()
-        controls.setSpacing(6)
+        controls.setSpacing(4)
 
         controls.addWidget(QLabel("Vista:"))
         self.view_mode_combo = QComboBox()
-        self.view_mode_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
-        self.view_mode_combo.setMinimumWidth(185)
+        self.view_mode_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.view_mode_combo.setMinimumContentsLength(6)
+        self.view_mode_combo.setMinimumWidth(0)
+        self.view_mode_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.view_mode_combo.addItem("Lado a lado (Antes / Después)", self.VIEW_SIDE_BY_SIDE)
+        self.view_mode_combo.addItem("Cortina (Antes ↔ Después)", self.VIEW_SWIPE)
         self.view_mode_combo.addItem("Solo Antes (mejor frame)", self.VIEW_BEFORE)
         self.view_mode_combo.addItem("Solo Después (apilado)", self.VIEW_AFTER)
         self.view_mode_combo.currentIndexChanged.connect(self._apply_view_mode)
-        controls.addWidget(self.view_mode_combo)
+        controls.addWidget(self.view_mode_combo, 1)
 
+        compact_btn_qss = "QPushButton { padding: 4px 8px; }"
         self.toggle_btn = QPushButton("Alternar")
+        self.toggle_btn.setStyleSheet(compact_btn_qss)
         self.toggle_btn.setToolTip("Alternar entre vista Antes y vista Después")
         self.toggle_btn.clicked.connect(self._toggle_before_after)
         controls.addWidget(self.toggle_btn)
 
         self.zoom_out_btn = QPushButton("−")
-        self.zoom_out_btn.setMinimumWidth(28)
+        self.zoom_out_btn.setStyleSheet("QPushButton { padding: 4px 4px; }")
+        self.zoom_out_btn.setFixedWidth(26)
         self.zoom_out_btn.clicked.connect(self.zoom_out)
         controls.addWidget(self.zoom_out_btn)
 
         self.zoom_label = QLabel("Zoom: Auto")
         self.zoom_label.setObjectName("monoValue")
-        self.zoom_label.setMinimumWidth(72)
+        self.zoom_label.setMinimumWidth(58)
         self.zoom_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         controls.addWidget(self.zoom_label)
 
         self.zoom_in_btn = QPushButton("+")
-        self.zoom_in_btn.setMinimumWidth(28)
+        self.zoom_in_btn.setStyleSheet("QPushButton { padding: 4px 4px; }")
+        self.zoom_in_btn.setFixedWidth(26)
         self.zoom_in_btn.clicked.connect(self.zoom_in)
         controls.addWidget(self.zoom_in_btn)
 
         self.fit_btn = QPushButton("Ajustar")
-        self.fit_btn.clicked.connect(self.fit_view)
+        self.fit_btn.setStyleSheet(compact_btn_qss)
+        self.fit_btn.setToolTip("Alternar rápidamente entre Encajar (Auto) y 100%")
+        self.fit_btn.clicked.connect(self._toggle_fit_or_100)
         controls.addWidget(self.fit_btn)
 
         self.reset_zoom_btn = QPushButton("100%")
+        self.reset_zoom_btn.setStyleSheet(compact_btn_qss)
         self.reset_zoom_btn.clicked.connect(self.reset_zoom)
         controls.addWidget(self.reset_zoom_btn)
 
-        controls.addStretch(1)
-
-        self.auto_stretch_checkbox = QCheckBox("Auto-stretch (pantalla)")
+        self.auto_stretch_checkbox = QCheckBox("Auto-stretch")
+        self.auto_stretch_checkbox.setToolTip("Estirado visual asinh solo en pantalla (no altera datos)")
         self.auto_stretch_checkbox.setChecked(True)
         self.auto_stretch_checkbox.toggled.connect(self._on_auto_stretch_toggled)
         controls.addWidget(self.auto_stretch_checkbox)
         root.addLayout(controls)
 
-        # QSplitter vertical: ~65% imágenes Antes/Después, ~35% Revelado + Resumen
+        # QSplitter vertical: ~60% imágenes Antes/Después o Cortina, ~40% Revelado + Resumen
         self.vertical_splitter = QSplitter(Qt.Orientation.Vertical)
         self.vertical_splitter.setChildrenCollapsible(False)
         self.vertical_splitter.splitterMoved.connect(self._on_splitter_moved)
@@ -519,8 +830,19 @@ class ComparisonViewer(QWidget):
         panes_row.setSpacing(8)
         self.before_pane = _ImagePane("Antes — Mejor frame individual")
         self.after_pane = _ImagePane("Después — Resultado ASTRA")
+        self.swipe_pane = _SwipeImagePane()
+        self.swipe_pane.setVisible(False)
+
+        # Conectar rueda del ratón y paneo sincronizado entre Antes y Después
+        self.before_pane.wheel_zoom_requested.connect(self._on_wheel_zoom)
+        self.after_pane.wheel_zoom_requested.connect(self._on_wheel_zoom)
+        self.swipe_pane.canvas.wheel_zoom_requested.connect(self._on_wheel_zoom)
+        self.before_pane.pan_fraction_changed.connect(self.after_pane.set_pan_fraction)
+        self.after_pane.pan_fraction_changed.connect(self.before_pane.set_pan_fraction)
+
         panes_row.addWidget(self.before_pane, 1)
         panes_row.addWidget(self.after_pane, 1)
+        panes_row.addWidget(self.swipe_pane, 1)
         self.vertical_splitter.addWidget(panes_widget)
 
         bottom_scroll = QScrollArea()
@@ -528,14 +850,16 @@ class ComparisonViewer(QWidget):
         bottom_scroll.setFrameShape(QFrame.Shape.NoFrame)
         bottom_scroll.setWidgetResizable(True)
         bottom_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.bottom_scroll = bottom_scroll
 
         bottom_container = QWidget()
         bottom_layout = QVBoxLayout(bottom_container)
-        bottom_layout.setContentsMargins(0, 4, 4, 4)
+        bottom_layout.setContentsMargins(0, 4, 6, 14)
         bottom_layout.setSpacing(8)
 
         bottom_layout.addWidget(self._build_develop_card())
         bottom_layout.addWidget(self._build_summary_card())
+        bottom_layout.addStretch(1)
 
         bottom_scroll.setWidget(bottom_container)
         self.vertical_splitter.addWidget(bottom_scroll)
@@ -554,93 +878,184 @@ class ComparisonViewer(QWidget):
         layout.setContentsMargins(10, 8, 10, 8)
         layout.setSpacing(6)
 
-        top_row = QHBoxLayout()
-        top_row.setSpacing(6)
         title = QLabel("Revelado post-apilado (no destructivo)")
         title.setObjectName("sectionTitle")
-        top_row.addWidget(title)
+        title.setWordWrap(True)
+        title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        layout.addWidget(title)
 
-        top_row.addStretch(1)
+        top_row = QHBoxLayout()
+        top_row.setSpacing(6)
 
         self.open_folder_btn = QPushButton("Abrir carpeta")
+        self.open_folder_btn.setMinimumWidth(0)
+        self.open_folder_btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.open_folder_btn.setEnabled(False)
         self.open_folder_btn.clicked.connect(self._open_output_folder)
-        top_row.addWidget(self.open_folder_btn)
+        top_row.addWidget(self.open_folder_btn, 1)
 
         self.export_btn = QPushButton("Exportar imagen...")
         self.export_btn.setObjectName("primaryBtn")
+        self.export_btn.setMinimumWidth(0)
+        self.export_btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.export_btn.setEnabled(False)
         self.export_btn.clicked.connect(self._export_developed_image)
-        top_row.addWidget(self.export_btn)
+        top_row.addWidget(self.export_btn, 1)
         layout.addLayout(top_row)
 
         presets_grid = QGridLayout()
         presets_grid.setHorizontalSpacing(6)
         presets_grid.setVerticalSpacing(4)
         self.preset_raw_btn = QPushButton("Crudo")
-        self.preset_balanced_btn = QPushButton("Detalle equilibrado")
+        self.preset_balanced_btn = QPushButton("Equilibrado")
         self.preset_max_btn = QPushButton("Máximo detalle")
         self.preset_mineral_btn = QPushButton("Luna Mineral")
+        self.auto_develop_btn = QPushButton("Auto-revelado")
+        self.auto_develop_btn.setToolTip(
+            "Auto-revelado científico: calcula parámetros deterministas a partir del ruido MAD, "
+            "dispersión RGB, percentil 99.5% y balance neutro (sin IA generativa)."
+        )
         self.reset_develop_btn = QPushButton("Restablecer")
+
+        for btn in (
+            self.preset_raw_btn,
+            self.preset_balanced_btn,
+            self.preset_max_btn,
+            self.preset_mineral_btn,
+            self.auto_develop_btn,
+            self.reset_develop_btn,
+        ):
+            btn.setMinimumWidth(0)
+            btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+
+        self._preset_buttons: dict[str, QPushButton] = {
+            "raw": self.preset_raw_btn,
+            "balanced": self.preset_balanced_btn,
+            "max_detail": self.preset_max_btn,
+            "mineral_moon": self.preset_mineral_btn,
+            "auto": self.auto_develop_btn,
+        }
+        for preset_btn in self._preset_buttons.values():
+            preset_btn.setCheckable(True)
+            preset_btn.setProperty("presetButton", True)
 
         self.preset_raw_btn.clicked.connect(lambda: self.apply_develop_preset("raw"))
         self.preset_balanced_btn.clicked.connect(lambda: self.apply_develop_preset("balanced"))
         self.preset_max_btn.clicked.connect(lambda: self.apply_develop_preset("max_detail"))
         self.preset_mineral_btn.clicked.connect(lambda: self.apply_develop_preset("mineral_moon"))
+        self.auto_develop_btn.clicked.connect(self.apply_auto_develop)
         self.reset_develop_btn.clicked.connect(lambda: self.apply_develop_preset("raw"))
 
         presets_grid.addWidget(self.preset_raw_btn, 0, 0)
         presets_grid.addWidget(self.preset_balanced_btn, 0, 1)
-        presets_grid.addWidget(self.preset_max_btn, 0, 2)
-        presets_grid.addWidget(self.preset_mineral_btn, 1, 0)
-        presets_grid.addWidget(self.reset_develop_btn, 1, 1)
+        presets_grid.addWidget(self.preset_max_btn, 1, 0)
+        presets_grid.addWidget(self.preset_mineral_btn, 1, 1)
+        presets_grid.addWidget(self.auto_develop_btn, 2, 0)
+        presets_grid.addWidget(self.reset_develop_btn, 2, 1)
         layout.addLayout(presets_grid)
 
         grid = QGridLayout()
-        grid.setHorizontalSpacing(10)
+        grid.setHorizontalSpacing(8)
         grid.setVerticalSpacing(4)
+        grid.setColumnStretch(1, 1)
 
-        self.rgb_align_cb = QCheckBox("Alinear canales RGB (dispersión atmosférica)")
-        self.rgb_align_cb.toggled.connect(self._schedule_develop)
+        self.rgb_align_cb = QCheckBox("Alinear canales RGB")
+        self.rgb_align_cb.setToolTip("Corrige dispersión atmosférica alineando canales R y B respecto a G")
+        self.rgb_align_cb.setMinimumWidth(0)
+        self.rgb_align_cb.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.rgb_align_cb.toggled.connect(self._on_rgb_align_toggled)
         grid.addWidget(self.rgb_align_cb, 0, 0, 1, 3)
+
+        self.auto_neutralize_cb = QCheckBox("Balance de color neutro (quitar tinte)")
+        self.auto_neutralize_cb.setToolTip(
+            "Neutraliza el pedestal de fondo por canal (R, G, B) y balancea la señal real "
+            "para eliminar tintes magenta/verdes antes de Wavelets y Luna Mineral."
+        )
+        self.auto_neutralize_cb.setMinimumWidth(0)
+        self.auto_neutralize_cb.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.auto_neutralize_cb.toggled.connect(self._on_auto_neutralize_toggled)
+        grid.addWidget(self.auto_neutralize_cb, 1, 0, 1, 3)
 
         self.detail_slider = QSlider(Qt.Orientation.Horizontal)
         self.detail_slider.setRange(0, 200)
         self.detail_slider.setValue(0)
+        self.detail_slider.setMinimumWidth(60)
         self.detail_slider.valueChanged.connect(self._on_develop_slider_changed)
         self.detail_val_label = QLabel("0.00")
         self.detail_val_label.setObjectName("monoValue")
-        grid.addWidget(QLabel("Detalle (Wavelets):"), 1, 0)
-        grid.addWidget(self.detail_slider, 1, 1)
-        grid.addWidget(self.detail_val_label, 1, 2)
+        grid.addWidget(QLabel("Wavelets:"), 2, 0)
+        grid.addWidget(self.detail_slider, 2, 1)
+        grid.addWidget(self.detail_val_label, 2, 2)
 
         self.mineral_slider = QSlider(Qt.Orientation.Horizontal)
         self.mineral_slider.setRange(100, 600)
         self.mineral_slider.setValue(100)
+        self.mineral_slider.setMinimumWidth(60)
         self.mineral_slider.valueChanged.connect(self._on_develop_slider_changed)
         self.mineral_val_label = QLabel("1.00×")
         self.mineral_val_label.setObjectName("monoValue")
-        grid.addWidget(QLabel("Color Mineral (Saturación):"), 2, 0)
-        grid.addWidget(self.mineral_slider, 2, 1)
-        grid.addWidget(self.mineral_val_label, 2, 2)
+        grid.addWidget(QLabel("Mineral:"), 3, 0)
+        grid.addWidget(self.mineral_slider, 3, 1)
+        grid.addWidget(self.mineral_val_label, 3, 2)
+
+        self.black_point_slider = QSlider(Qt.Orientation.Horizontal)
+        self.black_point_slider.setRange(0, 250)
+        self.black_point_slider.setValue(0)
+        self.black_point_slider.setMinimumWidth(60)
+        self.black_point_slider.valueChanged.connect(self._on_develop_slider_changed)
+        self.black_point_val_label = QLabel("0.000")
+        self.black_point_val_label.setObjectName("monoValue")
+        grid.addWidget(QLabel("P. negro:"), 4, 0)
+        grid.addWidget(self.black_point_slider, 4, 1)
+        grid.addWidget(self.black_point_val_label, 4, 2)
+
+        self.white_point_slider = QSlider(Qt.Orientation.Horizontal)
+        self.white_point_slider.setRange(10, 100)
+        self.white_point_slider.setSingleStep(1)
+        self.white_point_slider.setValue(100)
+        self.white_point_slider.setMinimumWidth(60)
+        self.white_point_slider.setToolTip(
+            "Punto blanco científico (0.10–1.00): expande el rango dinámico real en capturas oscuras sin depender de Auto-stretch."
+        )
+        self.white_point_slider.valueChanged.connect(self._on_develop_slider_changed)
+        self.white_point_val_label = QLabel("1.00")
+        self.white_point_val_label.setObjectName("monoValue")
+        grid.addWidget(QLabel("P. blanco:"), 5, 0)
+        grid.addWidget(self.white_point_slider, 5, 1)
+        grid.addWidget(self.white_point_val_label, 5, 2)
+
+        self.gamma_slider = QSlider(Qt.Orientation.Horizontal)
+        self.gamma_slider.setRange(50, 200)
+        self.gamma_slider.setValue(100)
+        self.gamma_slider.setMinimumWidth(60)
+        self.gamma_slider.valueChanged.connect(self._on_develop_slider_changed)
+        self.gamma_val_label = QLabel("1.00")
+        self.gamma_val_label.setObjectName("monoValue")
+        grid.addWidget(QLabel("Gamma:"), 6, 0)
+        grid.addWidget(self.gamma_slider, 6, 1)
+        grid.addWidget(self.gamma_val_label, 6, 2)
 
         self.highlight_slider = QSlider(Qt.Orientation.Horizontal)
         self.highlight_slider.setRange(0, 100)
         self.highlight_slider.setValue(0)
+        self.highlight_slider.setMinimumWidth(60)
         self.highlight_slider.valueChanged.connect(self._on_develop_slider_changed)
         self.highlight_val_label = QLabel("0.00")
         self.highlight_val_label.setObjectName("monoValue")
-        grid.addWidget(QLabel("Protección altas luces:"), 3, 0)
-        grid.addWidget(self.highlight_slider, 3, 1)
-        grid.addWidget(self.highlight_val_label, 3, 2)
+        grid.addWidget(QLabel("Altas luces:"), 7, 0)
+        grid.addWidget(self.highlight_slider, 7, 1)
+        grid.addWidget(self.highlight_val_label, 7, 2)
 
         layout.addLayout(grid)
 
         self.develop_status_label = QLabel(
-            "El revelado actúa sobre el apilado en memoria sin modificar el .SER original ni el apilado crudo."
+            "El revelado actúa sobre el apilado en memoria sin modificar el archivo original."
         )
         self.develop_status_label.setObjectName("mutedNotice")
         self.develop_status_label.setWordWrap(True)
+        self.develop_status_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.MinimumExpanding
+        )
         layout.addWidget(self.develop_status_label)
         return card
 
@@ -678,6 +1093,19 @@ class ComparisonViewer(QWidget):
         self.warnings_value.setObjectName("mutedNotice")
         self.warnings_value.setWordWrap(True)
 
+        for val_lbl in (
+            self.output_path_value,
+            self.provenance_path_value,
+            self.sha256_value,
+            self.frames_value,
+            self.multipoint_value,
+            self.color_balance_value,
+            self.timings_value,
+            self.warnings_value,
+        ):
+            val_lbl.setMinimumWidth(0)
+            val_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+
         form.addRow("Imagen derivada:", self.output_path_value)
         form.addRow("Procedencia JSON:", self.provenance_path_value)
         form.addRow("SHA-256 original:", self.sha256_value)
@@ -694,10 +1122,15 @@ class ComparisonViewer(QWidget):
             self.preset_balanced_btn,
             self.preset_max_btn,
             self.preset_mineral_btn,
+            self.auto_develop_btn,
             self.reset_develop_btn,
             self.rgb_align_cb,
+            self.auto_neutralize_cb,
             self.detail_slider,
             self.mineral_slider,
+            self.black_point_slider,
+            self.white_point_slider,
+            self.gamma_slider,
             self.highlight_slider,
             self.export_btn,
             self.open_folder_btn,
@@ -707,46 +1140,146 @@ class ComparisonViewer(QWidget):
     def get_develop_params(self) -> dict[str, Any]:
         return {
             "rgb_align": self.rgb_align_cb.isChecked(),
+            "auto_neutralize_color": self.auto_neutralize_cb.isChecked(),
             "detail_strength": self.detail_slider.value() / 100.0,
             "mineral_saturation": self.mineral_slider.value() / 100.0,
+            "black_point": self.black_point_slider.value() / 1000.0,
+            "white_point": self.white_point_slider.value() / 100.0,
+            "gamma": self.gamma_slider.value() / 100.0,
             "highlight_protection": self.highlight_slider.value() / 100.0,
+            "color_gains": self._auto_color_gains,
         }
 
     def is_develop_active(self) -> bool:
         p = self.get_develop_params()
         return (
             p["rgb_align"]
+            or p["auto_neutralize_color"]
             or p["detail_strength"] > 0.0
             or abs(p["mineral_saturation"] - 1.0) > 1e-6
+            or p["black_point"] > 0.0
+            or p["white_point"] < 1.0
+            or abs(p["gamma"] - 1.0) > 1e-6
             or p["highlight_protection"] > 0.0
+            or any(abs(g - 1.0) > 1e-6 for g in p["color_gains"])
         )
 
+    def _set_active_preset_button(self, preset_key: str | None) -> None:
+        """Marca exclusivamente el botón de preset activo (o desmarca todos si ``None``)."""
+        for key, btn in self._preset_buttons.items():
+            btn.blockSignals(True)
+            btn.setChecked(key == preset_key)
+            btn.blockSignals(False)
+
+    def _on_rgb_align_toggled(self, _checked: bool) -> None:
+        self._set_active_preset_button(None)
+        self._last_auto_diagnostics = None
+        self._schedule_develop()
+
+    def _on_auto_neutralize_toggled(self, checked: bool) -> None:
+        if not checked:
+            self._auto_color_gains = (1.0, 1.0, 1.0)
+        self._set_active_preset_button(None)
+        self._last_auto_diagnostics = None
+        self._schedule_develop()
+
     def apply_develop_preset(self, preset_key: str) -> None:
+        # (rgb_align, auto_neutralize, detail, mineral, black_point, gamma, highlight)
         presets = {
-            "raw": (False, 0, 100, 0),
-            "balanced": (False, 75, 100, 25),
-            "max_detail": (False, 150, 100, 45),
-            "mineral_moon": (True, 90, 350, 35),
+            "raw": (False, False, 0, 100, 0, 100, 0),
+            "balanced": (False, True, 75, 100, 0, 100, 25),
+            "max_detail": (False, True, 150, 100, 0, 100, 45),
+            "mineral_moon": (True, True, 90, 350, 0, 100, 35),
         }
-        rgb_align, detail_v, mineral_v, hl_v = presets.get(preset_key, presets["raw"])
-        for w in (self.rgb_align_cb, self.detail_slider, self.mineral_slider, self.highlight_slider):
+        effective_key = preset_key if preset_key in presets else "raw"
+        rgb_align, auto_neut, detail_v, mineral_v, bp_v, gamma_v, hl_v = presets[effective_key]
+        # Limpiar ganancias fijas previas para que auto_neutralize_color=True recalcule
+        # siempre las ganancias exactas sobre la imagen actual (incluyendo tras RGB Align).
+        self._auto_color_gains = (1.0, 1.0, 1.0)
+        self._last_auto_diagnostics = None
+        widgets = (
+            self.rgb_align_cb,
+            self.auto_neutralize_cb,
+            self.detail_slider,
+            self.mineral_slider,
+            self.black_point_slider,
+            self.white_point_slider,
+            self.gamma_slider,
+            self.highlight_slider,
+        )
+        for w in widgets:
             w.blockSignals(True)
         self.rgb_align_cb.setChecked(rgb_align)
+        self.auto_neutralize_cb.setChecked(auto_neut)
         self.detail_slider.setValue(detail_v)
         self.mineral_slider.setValue(mineral_v)
+        self.black_point_slider.setValue(bp_v)
+        self.white_point_slider.setValue(100)
+        self.gamma_slider.setValue(gamma_v)
         self.highlight_slider.setValue(hl_v)
-        for w in (self.rgb_align_cb, self.detail_slider, self.mineral_slider, self.highlight_slider):
+        for w in widgets:
             w.blockSignals(False)
 
+        self._set_active_preset_button(effective_key)
         self._update_develop_labels()
         self._dispatch_preview_develop()
+
+    def apply_auto_develop(self) -> dict[str, Any] | None:
+        """Ejecuta ``suggest_develop_params`` de ``astra_core``, ajusta los deslizadores y muestra diagnóstico."""
+        if self._after_preview_base is None:
+            return None
+        suggested, diagnostics = suggest_develop_params(
+            self._after_preview_base,
+            max_value=self._image_max_value,
+        )
+        self._auto_color_gains = suggested.color_gains
+        self._last_auto_diagnostics = diagnostics
+        want_neutralize = bool(suggested.auto_neutralize_color) or (
+            self._after_preview_base.ndim == 3
+        )
+
+        widgets = (
+            self.rgb_align_cb,
+            self.auto_neutralize_cb,
+            self.detail_slider,
+            self.mineral_slider,
+            self.black_point_slider,
+            self.white_point_slider,
+            self.gamma_slider,
+            self.highlight_slider,
+        )
+        for w in widgets:
+            w.blockSignals(True)
+        self.rgb_align_cb.setChecked(bool(suggested.rgb_align))
+        self.auto_neutralize_cb.setChecked(want_neutralize)
+        self.detail_slider.setValue(int(round(np.clip(suggested.detail_strength, 0.0, 2.0) * 100)))
+        self.mineral_slider.setValue(int(round(np.clip(suggested.mineral_saturation, 1.0, 6.0) * 100)))
+        self.black_point_slider.setValue(int(round(np.clip(suggested.black_point, 0.0, 0.25) * 1000)))
+        self.white_point_slider.setValue(int(round(np.clip(suggested.white_point, 0.10, 1.00) * 100)))
+        self.gamma_slider.setValue(int(round(np.clip(suggested.gamma, 0.50, 2.00) * 100)))
+        self.highlight_slider.setValue(int(round(np.clip(suggested.highlight_protection, 0.0, 1.0) * 100)))
+        for w in widgets:
+            w.blockSignals(False)
+
+        self._set_active_preset_button("auto")
+        self._update_develop_labels()
+        summary = f"Auto-revelado científico: {diagnostics['summary']}"
+        self.develop_status_label.setText(summary)
+        self.develop_status_label.setToolTip(summary)
+        self._dispatch_preview_develop()
+        return diagnostics
 
     def _update_develop_labels(self) -> None:
         self.detail_val_label.setText(f"{self.detail_slider.value() / 100.0:.2f}")
         self.mineral_val_label.setText(f"{self.mineral_slider.value() / 100.0:.2f}×")
+        self.black_point_val_label.setText(f"{self.black_point_slider.value() / 1000.0:.3f}")
+        self.white_point_val_label.setText(f"{self.white_point_slider.value() / 100.0:.2f}")
+        self.gamma_val_label.setText(f"{self.gamma_slider.value() / 100.0:.2f}")
         self.highlight_val_label.setText(f"{self.highlight_slider.value() / 100.0:.2f}")
 
     def _on_develop_slider_changed(self) -> None:
+        self._set_active_preset_button(None)
+        self._last_auto_diagnostics = None
         self._update_develop_labels()
         self._schedule_develop()
 
@@ -799,6 +1332,7 @@ class ComparisonViewer(QWidget):
             run_rgb_align=run_rgb_align,
             cached_rgb_shifts=self._cached_rgb_align_shifts if want_rgb_align else None,
             params=params,
+            max_value=self._image_max_value,
             auto_stretch=self.auto_stretch_checkbox.isChecked(),
             is_bgr=self._after_is_bgr,
         )
@@ -810,6 +1344,18 @@ class ComparisonViewer(QWidget):
         """Alias compatible que despacha el revelado asíncrono de vista previa."""
         self._dispatch_preview_develop()
 
+    def _format_neutralize_diag(self, applied_meta: dict[str, Any]) -> str:
+        bg = applied_meta.get("neutralize_bg_pedestal_norm")
+        wb = applied_meta.get("color_gains")
+        mf = applied_meta.get("neutralize_mask_fraction")
+        if bg is None or wb is None:
+            return ""
+        mask_str = f" · mask={float(mf) * 100.0:.1f}%" if mf is not None else ""
+        return (
+            f"BG=({bg[0]:.3f},{bg[1]:.3f},{bg[2]:.3f}) · "
+            f"WB=({wb[0]:.2f},{wb[1]:.2f},{wb[2]:.2f}){mask_str}"
+        )
+
     def _on_preview_develop_ready(
         self,
         request_id: int,
@@ -817,6 +1363,7 @@ class ComparisonViewer(QWidget):
         rgb_aligned_cache: np.ndarray | None,
         rgb_shifts: dict[str, dict[str, int | float]] | None,
         params: dict[str, Any],
+        applied_meta: dict[str, Any] | None = None,
     ) -> None:
         # Guardar caché de RGB Align aunque llegue otra actualización de sliders
         if rgb_aligned_cache is not None:
@@ -834,24 +1381,47 @@ class ComparisonViewer(QWidget):
             fit_to_view=self._fit_to_view,
             smooth=True,
         )
+        self.swipe_pane.set_pixmaps(
+            self._before_pixmap_cached,
+            self._after_pixmap_cached,
+            zoom=self._zoom,
+            fit_to_view=self._fit_to_view,
+        )
 
         if not (
             params["rgb_align"]
+            or params.get("auto_neutralize_color", False)
             or params["detail_strength"] > 0.0
             or abs(params["mineral_saturation"] - 1.0) > 1e-6
+            or params.get("black_point", 0.0) > 0.0
+            or params.get("white_point", 1.0) < 1.0
+            or abs(params.get("gamma", 1.0) - 1.0) > 1e-6
             or params["highlight_protection"] > 0.0
+            or any(abs(float(g) - 1.0) > 1e-6 for g in params.get("color_gains", (1.0, 1.0, 1.0)))
         ):
             self.develop_status_label.setText(
                 "Mostrando apilado crudo sin revelado post-apilado."
             )
             return
 
+        neut_diag = self._format_neutralize_diag(applied_meta or {})
+        if self._last_auto_diagnostics is not None:
+            base_sum = f"Auto-revelado: {self._last_auto_diagnostics['summary']}"
+            summary = f"{base_sum} · {neut_diag}" if neut_diag else base_sum
+            self.develop_status_label.setText(summary)
+            self.develop_status_label.setToolTip(summary)
+            return
+
         extra = ""
+        if neut_diag:
+            extra += f" · {neut_diag}"
+        elif params.get("auto_neutralize_color", False):
+            extra += " · Balance neutro ON"
         if params["rgb_align"] and rgb_shifts:
             r_s = rgb_shifts["red"]
             b_s = rgb_shifts["blue"]
-            extra = (
-                f" · RGB Align (cacheado) R=({r_s['dy']:+d},{r_s['dx']:+d}), "
+            extra += (
+                f" · RGB Align R=({r_s['dy']:+d},{r_s['dx']:+d}), "
                 f"B=({b_s['dy']:+d},{b_s['dx']:+d}) px"
             )
         is_downsampled = (
@@ -860,15 +1430,20 @@ class ComparisonViewer(QWidget):
             and self._after_preview_base.shape != self._raw_after_array.shape
         )
         res_note = (
-            " (vista previa rápida ≤1400 px; al exportar se procesa a resolución completa)"
+            " (vista previa ≤1400 px; exportación a resolución completa)"
             if is_downsampled
             else ""
         )
-        self.develop_status_label.setText(
+        status_text = (
             f"Revelado activo: Wavelets={params['detail_strength']:.2f}, "
             f"Mineral={params['mineral_saturation']:.2f}×, "
-            f"Altas luces={params['highlight_protection']:.2f}{extra}{res_note}."
+            f"BP={params.get('black_point', 0.0):.3f}, "
+            f"WP={params.get('white_point', 1.0):.2f}, "
+            f"Gamma={params.get('gamma', 1.0):.2f}, "
+            f"HL={params['highlight_protection']:.2f}{extra}{res_note}."
         )
+        self.develop_status_label.setText(status_text)
+        self.develop_status_label.setToolTip(status_text)
 
     def _on_preview_develop_failed(self, request_id: int, error_msg: str) -> None:
         if request_id != self._latest_request_id:
@@ -885,6 +1460,12 @@ class ComparisonViewer(QWidget):
     ) -> None:
         """Actualiza el visor Antes/Después con caché ligero <=1400 px para fluidez 60 FPS."""
         self._result = result
+        self._loaded_provenance = None
+        self._loaded_stack_path = None
+        self._auto_color_gains = (1.0, 1.0, 1.0)
+        self._last_auto_diagnostics = None
+        in_depth = int(result.provenance.input_metadata.get("pixel_depth_per_plane", 16))
+        self._image_max_value = 255.0 if in_depth == 8 else 65535.0
         self._before_full_array = np.asarray(before_frame)
         self._raw_after_array = np.asarray(result.stacked_image)
         self._before_is_bgr = before_is_bgr
@@ -895,6 +1476,17 @@ class ComparisonViewer(QWidget):
         self._after_preview_base = _downsample_for_preview(self._raw_after_array, max_dim=PREVIEW_MAX_DIM)
         self._after_preview_rgb_aligned = None
         self._cached_rgb_align_shifts = None
+
+        h_in, w_in = self._before_full_array.shape[:2]
+        h_out, w_out = self._raw_after_array.shape[:2]
+        self.before_pane.set_title(f"Antes — Mejor frame ({w_in}×{h_in} px)")
+        if result.drizzle_metrics is not None:
+            dm = result.drizzle_metrics
+            self.after_pane.set_title(
+                f"Después — Drizzle {dm.drizzle_scale:.1f}× ({w_out}×{h_out} px)"
+            )
+        else:
+            self.after_pane.set_title(f"Después — Resultado ASTRA ({w_out}×{h_out} px)")
 
         # Cachear QPixmap de Antes una sola vez
         self._rebuild_before_pixmap_cache()
@@ -911,16 +1503,37 @@ class ComparisonViewer(QWidget):
             fit_to_view=self._fit_to_view,
             smooth=True,
         )
+        self.swipe_pane.set_pixmaps(
+            self._before_pixmap_cached,
+            self._after_pixmap_cached,
+            zoom=self._zoom,
+            fit_to_view=self._fit_to_view,
+        )
 
         self._set_develop_enabled(True)
-        for w in (self.rgb_align_cb, self.detail_slider, self.mineral_slider, self.highlight_slider):
+        reset_widgets = (
+            self.rgb_align_cb,
+            self.auto_neutralize_cb,
+            self.detail_slider,
+            self.mineral_slider,
+            self.black_point_slider,
+            self.white_point_slider,
+            self.gamma_slider,
+            self.highlight_slider,
+        )
+        for w in reset_widgets:
             w.blockSignals(True)
         self.rgb_align_cb.setChecked(False)
+        self.auto_neutralize_cb.setChecked(False)
         self.detail_slider.setValue(0)
         self.mineral_slider.setValue(100)
+        self.black_point_slider.setValue(0)
+        self.white_point_slider.setValue(100)
+        self.gamma_slider.setValue(100)
         self.highlight_slider.setValue(0)
-        for w in (self.rgb_align_cb, self.detail_slider, self.mineral_slider, self.highlight_slider):
+        for w in reset_widgets:
             w.blockSignals(False)
+        self._set_active_preset_button("raw")
         self._update_develop_labels()
         self.develop_status_label.setText(
             "Mostrando apilado crudo sin revelado post-apilado."
@@ -935,7 +1548,13 @@ class ComparisonViewer(QWidget):
             f"{sel.selected_count} apilados / {sel.discarded_count} descartados "
             f"(de {sel.total_frames} totales, {sel.keep_percent:.1f}%, referencia #{sel.reference_index})"
         )
-        if result.multipoint_diagnostics is not None:
+        if result.drizzle_metrics is not None:
+            dm = result.drizzle_metrics
+            self.multipoint_value.setText(
+                f"Drizzle {dm.drizzle_scale:.1f}× (pixfrac {dm.drizzle_pixfrac:.2f}, FFT subpíxel) · "
+                f"confianza media: {dm.mean_confidence:.3f} · huecos: {dm.zero_weight_fraction * 100.0:.3f}%"
+            )
+        elif result.multipoint_diagnostics is not None:
             mp = result.multipoint_diagnostics
             self.multipoint_value.setText(
                 f"Multipunto ({mp.ap_size} px, overlap {mp.ap_overlap:.2f}) · "
@@ -983,19 +1602,145 @@ class ComparisonViewer(QWidget):
         self.warnings_value.style().unpolish(self.warnings_value)
         self.warnings_value.style().polish(self.warnings_value)
 
+    def set_loaded_stacked_image(self, loaded: LoadedStackedImage) -> ProvenanceRecord:
+        """Carga un apilado existente (TIFF/FITS) directamente en el visor de Revelado."""
+        prov = ProvenanceRecord(
+            input_path=loaded.path.as_posix(),
+            input_name=loaded.path.name,
+            input_sha256=loaded.sha256,
+            input_metadata=dict(loaded.metadata),
+        )
+        prov.add_operation(
+            algorithm=f"load_stacked_{loaded.format}",
+            version=ASTRA_VERSION,
+            parameters={
+                "source_name": loaded.path.name,
+                "format": loaded.format,
+                "bit_depth": loaded.bit_depth,
+            },
+        )
+
+        self._result = None
+        self._loaded_provenance = prov
+        self._loaded_stack_path = loaded.path
+        self._auto_color_gains = (1.0, 1.0, 1.0)
+        self._last_auto_diagnostics = None
+        self._image_max_value = (
+            65535.0
+            if loaded.bit_depth == 16
+            else (255.0 if loaded.bit_depth == 8 else None)
+        )
+        self._before_full_array = np.asarray(loaded.image)
+        self._raw_after_array = np.asarray(loaded.image)
+        self._before_is_bgr = False
+        self._after_is_bgr = False
+
+        self._before_preview = _downsample_for_preview(self._before_full_array, max_dim=PREVIEW_MAX_DIM)
+        self._after_preview_base = _downsample_for_preview(self._raw_after_array, max_dim=PREVIEW_MAX_DIM)
+        self._after_preview_rgb_aligned = None
+        self._cached_rgb_align_shifts = None
+
+        h, w = self._raw_after_array.shape[:2]
+        self.before_pane.set_title(f"Antes — Apilado original ({w}×{h} px)")
+        self.after_pane.set_title(f"Después — Revelado ({w}×{h} px)")
+
+        self._rebuild_before_pixmap_cache()
+        self._after_pixmap_cached = array_to_display_pixmap(
+            self._after_preview_base,
+            auto_stretch=self.auto_stretch_checkbox.isChecked(),
+            is_bgr=False,
+        )
+        self.after_pane.set_pixmap(
+            self._after_pixmap_cached,
+            self._zoom,
+            fit_to_view=self._fit_to_view,
+            smooth=True,
+        )
+        self.swipe_pane.set_pixmaps(
+            self._before_pixmap_cached,
+            self._after_pixmap_cached,
+            zoom=self._zoom,
+            fit_to_view=self._fit_to_view,
+        )
+
+        # Detectar dominante fuerte en TIFF/FITS cargado (p. ej. magenta PIPP/RAW):
+        # Antes conserva el original crudo; Después activa neutralización no destructiva automáticamente.
+        auto_cast_detected = False
+        cast_dev = 0.0
+        if self._after_preview_base.ndim == 3:
+            _sug, load_diag = suggest_develop_params(
+                self._after_preview_base,
+                max_value=self._image_max_value,
+            )
+            cast_dev = float(load_diag.get("color_cast_deviation", 0.0))
+            auto_cast_detected = cast_dev > 0.15
+
+        self._set_develop_enabled(True)
+        reset_widgets = (
+            self.rgb_align_cb,
+            self.auto_neutralize_cb,
+            self.detail_slider,
+            self.mineral_slider,
+            self.black_point_slider,
+            self.white_point_slider,
+            self.gamma_slider,
+            self.highlight_slider,
+        )
+        for w_ctrl in reset_widgets:
+            w_ctrl.blockSignals(True)
+        self.rgb_align_cb.setChecked(False)
+        self.auto_neutralize_cb.setChecked(auto_cast_detected)
+        self.detail_slider.setValue(0)
+        self.mineral_slider.setValue(100)
+        self.black_point_slider.setValue(0)
+        self.white_point_slider.setValue(100)
+        self.gamma_slider.setValue(100)
+        self.highlight_slider.setValue(0)
+        for w_ctrl in reset_widgets:
+            w_ctrl.blockSignals(False)
+        self._set_active_preset_button(None if auto_cast_detected else "raw")
+        self._update_develop_labels()
+        if auto_cast_detected:
+            self.develop_status_label.setText(
+                f"Dominante de color detectada (desv. {cast_dev:.2f}): Balance de color neutro "
+                "activado en Después (Antes muestra el original crudo)."
+            )
+            self._dispatch_preview_develop()
+        else:
+            self.develop_status_label.setText(
+                f"Apilado cargado ({loaded.format.upper()} {loaded.bit_depth}-bit): listo para revelar y exportar."
+            )
+
+        self.output_path_value.setText(str(loaded.path))
+        self.provenance_path_value.setText("Se generará al exportar imagen revelada")
+        self.sha256_value.setText(loaded.sha256)
+        self.frames_value.setText(f"Apilado externo ({w}×{h} px, {loaded.bit_depth}-bit {loaded.format.upper()})")
+        self.multipoint_value.setText("Apilado previo cargado directamente")
+        self.color_balance_value.setText("Ninguno (datos crudos)")
+        self.timings_value.setText("Carga directa sin re-apilado")
+        self.warnings_value.setText("Sin advertencias")
+        self.warnings_value.setObjectName("mutedNotice")
+        self.warnings_value.style().unpolish(self.warnings_value)
+        self.warnings_value.style().polish(self.warnings_value)
+        return prov
+
     def _open_output_folder(self) -> None:
-        if self._result is None:
+        base_path = self._result.output_path if self._result is not None else self._loaded_stack_path
+        if base_path is None:
             return
-        folder = self._result.output_path.parent
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(base_path.parent)))
 
     def _export_developed_image(self) -> None:
-        if self._result is None or self._raw_after_array is None:
+        active_prov = (
+            self._result.provenance if self._result is not None else self._loaded_provenance
+        )
+        base_out = (
+            self._result.output_path if self._result is not None else self._loaded_stack_path
+        )
+        if active_prov is None or base_out is None or self._raw_after_array is None:
             return
 
-        suggested = self._result.output_path.with_name(
-            f"{self._result.output_path.stem}_developed.tiff"
-        )
+        suggested = base_out.with_name(f"{base_out.stem}_developed.tiff")
         selected_path, selected_filter = QFileDialog.getSaveFileName(
             self,
             "Exportar imagen revelada",
@@ -1006,12 +1751,12 @@ class ComparisonViewer(QWidget):
             return
 
         out_path = Path(selected_path)
-        source_ser = Path(self._result.provenance.input_path)
-        if out_path.resolve() in (source_ser.resolve(), self._result.output_path.resolve()):
+        source_path = Path(active_prov.input_path)
+        if out_path.resolve() in (source_path.resolve(), base_out.resolve()):
             QMessageBox.warning(
                 self,
                 "Ruta protegida",
-                "Elige un nombre de archivo nuevo para no sobrescribir ni el .SER original ni el apilado crudo.",
+                "Elige un nombre de archivo nuevo para no sobrescribir ni el archivo original ni el apilado crudo.",
             )
             return
 
@@ -1021,9 +1766,10 @@ class ComparisonViewer(QWidget):
         )
         task = _FullResExportTask(
             raw_image=self._raw_after_array,
-            result=self._result,
+            provenance=active_prov,
             out_path=out_path,
             selected_filter=selected_filter,
+            keep_percent=self._result.selection.keep_percent if self._result is not None else None,
             develop_active=self.is_develop_active(),
             develop_params=self.get_develop_params(),
         )
@@ -1045,6 +1791,10 @@ class ComparisonViewer(QWidget):
     def clear(self) -> None:
         self._latest_request_id += 1
         self._result = None
+        self._loaded_provenance = None
+        self._loaded_stack_path = None
+        self._auto_color_gains = (1.0, 1.0, 1.0)
+        self._last_auto_diagnostics = None
         self._before_full_array = None
         self._raw_after_array = None
         self._before_preview = None
@@ -1053,9 +1803,11 @@ class ComparisonViewer(QWidget):
         self._cached_rgb_align_shifts = None
         self._before_pixmap_cached = None
         self._after_pixmap_cached = None
+        self._set_active_preset_button(None)
         self._set_develop_enabled(False)
         self.before_pane.set_pixmap(None, self._zoom, fit_to_view=self._fit_to_view)
         self.after_pane.set_pixmap(None, self._zoom, fit_to_view=self._fit_to_view)
+        self.swipe_pane.set_pixmaps(None, None, zoom=self._zoom, fit_to_view=self._fit_to_view)
         self.output_path_value.setText("—")
         self.provenance_path_value.setText("—")
         self.sha256_value.setText("—")
@@ -1072,8 +1824,10 @@ class ComparisonViewer(QWidget):
 
     def _apply_view_mode(self) -> None:
         mode = self.view_mode_combo.currentData()
+        is_swipe = mode == self.VIEW_SWIPE
         self.before_pane.setVisible(mode in (self.VIEW_SIDE_BY_SIDE, self.VIEW_BEFORE))
         self.after_pane.setVisible(mode in (self.VIEW_SIDE_BY_SIDE, self.VIEW_AFTER))
+        self.swipe_pane.setVisible(is_swipe)
         self._refresh_zoom(smooth=True)
 
     def _toggle_before_after(self) -> None:
@@ -1082,6 +1836,21 @@ class ComparisonViewer(QWidget):
             self.set_view_mode(self.VIEW_BEFORE)
         else:
             self.set_view_mode(self.VIEW_AFTER)
+
+    def _toggle_fit_or_100(self) -> None:
+        """Alterna rápidamente entre Encajar (Auto) y Zoom 100%."""
+        if self._fit_to_view:
+            self.reset_zoom()
+        else:
+            self.fit_view()
+
+    def _on_wheel_zoom(self, factor: float) -> None:
+        if self._fit_to_view:
+            self._fit_to_view = False
+            self._zoom = 1.0
+        self._zoom = float(np.clip(round(self._zoom * factor, 3), 0.25, 8.0))
+        self._refresh_zoom(smooth=False)
+        self._smooth_scale_timer.start()
 
     def zoom_in(self) -> None:
         self._fit_to_view = False
@@ -1108,8 +1877,7 @@ class ComparisonViewer(QWidget):
             self._smooth_scale_timer.start()
 
     def _apply_smooth_zoom_pass(self) -> None:
-        if self._fit_to_view:
-            self._refresh_zoom(smooth=True)
+        self._refresh_zoom(smooth=True)
 
     def _refresh_zoom(self, *, smooth: bool = False) -> None:
         self.zoom_label.setText(
@@ -1117,9 +1885,358 @@ class ComparisonViewer(QWidget):
         )
         self.before_pane.update_zoom(self._zoom, fit_to_view=self._fit_to_view, smooth=smooth)
         self.after_pane.update_zoom(self._zoom, fit_to_view=self._fit_to_view, smooth=smooth)
+        self.swipe_pane.set_pixmaps(
+            self._before_pixmap_cached,
+            self._after_pixmap_cached,
+            zoom=self._zoom,
+            fit_to_view=self._fit_to_view,
+        )
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         if self._fit_to_view:
             self._refresh_zoom(smooth=False)
+            self._smooth_scale_timer.start()
+
+
+class _ConfidenceExportSignals(QObject):
+    finished = Signal(str)
+    failed = Signal(str)
+
+
+class _ConfidenceExportTask(QRunnable):
+    """Exporta el mapa de confianza en segundo plano llamando a ``astra_core``."""
+
+    def __init__(
+        self,
+        confidence_map: np.ndarray,
+        output_path: Path,
+        *,
+        colormap: ConfidenceColormap,
+        source_path: Path | None,
+        metadata: dict[str, Any] | None,
+    ) -> None:
+        super().__init__()
+        self._confidence_map = confidence_map
+        self._output_path = output_path
+        self._colormap = colormap
+        self._source_path = source_path
+        self._metadata = metadata
+        self.signals = _ConfidenceExportSignals()
+
+    def run(self) -> None:
+        try:
+            saved = export_confidence_map(
+                self._confidence_map,
+                self._output_path,
+                colormap=self._colormap,
+                source_path=self._source_path,
+                metadata=self._metadata,
+            )
+            self.signals.finished.emit(saved.name)
+        except Exception as exc:  # pragma: no cover
+            self.signals.failed.emit(str(exc))
+
+
+class ConfidenceMapViewer(QWidget):
+    """Visor responsivo 60 FPS para el mapa de confianza píxel a píxel de Drizzle."""
+
+    COLORMAP_HEATMAP = "heatmap"
+    COLORMAP_GRAYSCALE = "grayscale"
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._confidence_full: np.ndarray | None = None
+        self._confidence_preview: np.ndarray | None = None
+        self._metrics: DrizzleMetrics | None = None
+        self._source_path: Path | None = None
+        self._stack_output_path: Path | None = None
+        self._pixmap_cached: QPixmap | None = None
+        self._thread_pool = QThreadPool.globalInstance()
+
+        self._smooth_scale_timer = QTimer(self)
+        self._smooth_scale_timer.setSingleShot(True)
+        self._smooth_scale_timer.setInterval(120)
+        self._smooth_scale_timer.timeout.connect(self._apply_smooth_pass)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(8)
+
+        # Barra superior compacta: modo de color + exportar
+        top_bar = QHBoxLayout()
+        top_bar.setSpacing(8)
+
+        top_bar.addWidget(QLabel("Vista:"))
+        self.colormap_combo = QComboBox()
+        self.colormap_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.colormap_combo.setMinimumContentsLength(10)
+        self.colormap_combo.setMinimumWidth(0)
+        self.colormap_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.colormap_combo.addItem("Mapa de calor científico", self.COLORMAP_HEATMAP)
+        self.colormap_combo.addItem("Escala de grises", self.COLORMAP_GRAYSCALE)
+        self.colormap_combo.currentIndexChanged.connect(self._rebuild_preview_pixmap)
+        top_bar.addWidget(self.colormap_combo, 1)
+
+        top_bar.addStretch(1)
+
+        self.export_confidence_btn = QPushButton("Exportar mapa de confianza...")
+        self.export_confidence_btn.setObjectName("primaryBtn")
+        self.export_confidence_btn.setEnabled(False)
+        self.export_confidence_btn.clicked.connect(self._export_confidence_map)
+        top_bar.addWidget(self.export_confidence_btn)
+        root.addLayout(top_bar)
+
+        # Leyenda simple 0.0 -> 1.0
+        legend_row = QHBoxLayout()
+        legend_row.setSpacing(8)
+        low_lbl = QLabel("0.0 (baja / huecos)")
+        low_lbl.setObjectName("mutedNotice")
+        legend_row.addWidget(low_lbl)
+
+        self.legend_bar = QFrame()
+        self.legend_bar.setFixedHeight(12)
+        self.legend_bar.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        legend_row.addWidget(self.legend_bar, 1)
+
+        high_lbl = QLabel("1.0 (alta confianza)")
+        high_lbl.setObjectName("mutedNotice")
+        legend_row.addWidget(high_lbl)
+        root.addLayout(legend_row)
+
+        # Visor principal con escalado fluido <= 1400 px
+        self.preview_pane = _ImagePane("Mapa de confianza píxel a píxel")
+        self.preview_pane.set_empty_text(
+            "Sin mapa de confianza. Ejecuta el pipeline con Drizzle (1.5× o 2.0×) para generarlo."
+        )
+        root.addWidget(self.preview_pane, 1)
+
+        # Tarjeta compacta de métricas físicas
+        metrics_card = QFrame()
+        metrics_card.setObjectName("cardFrame")
+        metrics_card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+        grid = QGridLayout(metrics_card)
+        grid.setContentsMargins(12, 8, 12, 8)
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(4)
+
+        self.metric_scale_val = QLabel("—")
+        self.metric_pixfrac_val = QLabel("—")
+        self.metric_mean_conf_val = QLabel("—")
+        self.metric_median_cov_val = QLabel("—")
+        self.metric_min_cov_val = QLabel("—")
+        self.metric_zero_frac_val = QLabel("—")
+        for lbl in (
+            self.metric_scale_val,
+            self.metric_pixfrac_val,
+            self.metric_mean_conf_val,
+            self.metric_median_cov_val,
+            self.metric_min_cov_val,
+            self.metric_zero_frac_val,
+        ):
+            lbl.setObjectName("monoValue")
+            lbl.setWordWrap(True)
+
+        grid.addWidget(QLabel("Escala:"), 0, 0)
+        grid.addWidget(self.metric_scale_val, 0, 1)
+        grid.addWidget(QLabel("pixfrac:"), 0, 2)
+        grid.addWidget(self.metric_pixfrac_val, 0, 3)
+
+        grid.addWidget(QLabel("Confianza media:"), 1, 0)
+        grid.addWidget(self.metric_mean_conf_val, 1, 1)
+        grid.addWidget(QLabel("Cobertura mediana:"), 1, 2)
+        grid.addWidget(self.metric_median_cov_val, 1, 3)
+
+        grid.addWidget(QLabel("Cobertura mínima:"), 2, 0)
+        grid.addWidget(self.metric_min_cov_val, 2, 1)
+        grid.addWidget(QLabel("% sin cobertura (weight = 0):"), 2, 2)
+        grid.addWidget(self.metric_zero_frac_val, 2, 3)
+
+        self.status_label = QLabel(
+            "El mapa de confianza deriva exclusivamente de cobertura real y consistencia temporal (Welford)."
+        )
+        self.status_label.setObjectName("mutedNotice")
+        self.status_label.setWordWrap(True)
+        self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        grid.addWidget(self.status_label, 3, 0, 1, 4)
+
+        root.addWidget(metrics_card)
+        self._update_legend_style()
+
+    def _update_legend_style(self) -> None:
+        mode = self.colormap_combo.currentData()
+        if mode == self.COLORMAP_GRAYSCALE:
+            grad = "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #000000, stop:1 #ffffff)"
+        else:
+            grad = (
+                "qlineargradient(x1:0, y1:0, x2:1, y2:0, "
+                "stop:0.0 #0c0826, stop:0.2 #57106e, stop:0.4 #bc3754, "
+                "stop:0.6 #f98e09, stop:0.8 #fcd225, stop:1.0 #fcffa4)"
+            )
+        self.legend_bar.setStyleSheet(
+            f"background: {grad}; border: 1px solid #2b3a4e; border-radius: 4px;"
+        )
+
+    def set_confidence_data(
+        self,
+        confidence_map: np.ndarray | None,
+        metrics: DrizzleMetrics | None = None,
+        *,
+        source_path: Path | None = None,
+        stack_output_path: Path | None = None,
+    ) -> None:
+        """Carga el mapa de confianza y métricas del último apilado Drizzle."""
+        self._source_path = source_path
+        self._stack_output_path = stack_output_path
+        self._metrics = metrics
+
+        if confidence_map is None:
+            self.clear()
+            return
+
+        self._confidence_full = np.asarray(confidence_map, dtype=np.float32)
+        self._confidence_preview = _downsample_for_preview(
+            self._confidence_full, max_dim=PREVIEW_MAX_DIM
+        )
+        h_full, w_full = self._confidence_full.shape[:2]
+        self.preview_pane.set_title(f"Mapa de confianza ({w_full}×{h_full} px)")
+        self.export_confidence_btn.setEnabled(True)
+
+        if metrics is not None:
+            self.metric_scale_val.setText(f"{metrics.drizzle_scale:.1f}×")
+            self.metric_pixfrac_val.setText(f"{metrics.drizzle_pixfrac:.2f}")
+            self.metric_mean_conf_val.setText(f"{metrics.mean_confidence:.3f}")
+            self.metric_median_cov_val.setText(f"{metrics.median_coverage:.2f}")
+            self.metric_min_cov_val.setText(f"{metrics.min_coverage:.2f}")
+            self.metric_zero_frac_val.setText(
+                f"{metrics.zero_weight_fraction * 100.0:.3f}% ({metrics.zero_weight_pixels:,} px)"
+            )
+        else:
+            mean_c = float(np.mean(self._confidence_full, dtype=np.float64))
+            zero_px = int(np.count_nonzero(self._confidence_full <= 0.0))
+            zero_pct = (zero_px / max(1, self._confidence_full.size)) * 100.0
+            self.metric_scale_val.setText("—")
+            self.metric_pixfrac_val.setText("—")
+            self.metric_mean_conf_val.setText(f"{mean_c:.3f}")
+            self.metric_median_cov_val.setText("—")
+            self.metric_min_cov_val.setText("—")
+            self.metric_zero_frac_val.setText(f"{zero_pct:.3f}% ({zero_px:,} px)")
+
+        self._rebuild_preview_pixmap()
+
+    def clear(self) -> None:
+        self._confidence_full = None
+        self._confidence_preview = None
+        self._metrics = None
+        self._pixmap_cached = None
+        self.export_confidence_btn.setEnabled(False)
+        self.preview_pane.set_title("Mapa de confianza píxel a píxel")
+        self.preview_pane.set_empty_text(
+            "Sin mapa de confianza. Ejecuta el pipeline con Drizzle (1.5× o 2.0×) para generarlo."
+        )
+        self.preview_pane.set_pixmap(None, 1.0, fit_to_view=True, smooth=True)
+        for lbl in (
+            self.metric_scale_val,
+            self.metric_pixfrac_val,
+            self.metric_mean_conf_val,
+            self.metric_median_cov_val,
+            self.metric_min_cov_val,
+            self.metric_zero_frac_val,
+        ):
+            lbl.setText("—")
+        self.status_label.setText(
+            "Ejecuta un apilado con Drizzle (1.5× o 2.0×) para generar y exportar el mapa de confianza."
+        )
+
+    def _rebuild_preview_pixmap(self) -> None:
+        self._update_legend_style()
+        if self._confidence_preview is None:
+            return
+        mode = self.colormap_combo.currentData()
+        if mode == self.COLORMAP_GRAYSCALE:
+            u8 = np.clip(np.rint(self._confidence_preview * 255.0), 0.0, 255.0).astype(np.uint8)
+            u8 = np.ascontiguousarray(u8)
+            h, w = u8.shape
+            qimg = QImage(u8.data, w, h, w, QImage.Format.Format_Grayscale8).copy()
+        else:
+            rgb = render_confidence_heatmap(self._confidence_preview)
+            rgb = np.ascontiguousarray(rgb)
+            h, w, _ = rgb.shape
+            qimg = QImage(rgb.data, w, h, w * 3, QImage.Format.Format_RGB888).copy()
+
+        self._pixmap_cached = QPixmap.fromImage(qimg)
+        self.preview_pane.set_pixmap(self._pixmap_cached, 1.0, fit_to_view=True, smooth=True)
+
+    def _export_confidence_map(self) -> None:
+        if self._confidence_full is None:
+            return
+        if self._stack_output_path is not None:
+            suggested = self._stack_output_path.with_name(
+                f"{self._stack_output_path.stem}_confidence.tiff"
+            )
+        else:
+            suggested = Path("astra_confidence_map.tiff")
+
+        selected_path, selected_filter = QFileDialog.getSaveFileName(
+            self,
+            "Exportar mapa de confianza",
+            str(suggested),
+            "TIFF 16-bit científico (*.tiff *.tif);;PNG mapa de calor / grises (*.png)",
+        )
+        if not selected_path:
+            return
+
+        out_path = Path(selected_path)
+        suffix = out_path.suffix.lower()
+        if "PNG" in selected_filter and suffix != ".png":
+            out_path = out_path.with_suffix(".png")
+        elif "TIFF" in selected_filter and suffix not in (".tiff", ".tif"):
+            out_path = out_path.with_suffix(".tiff")
+
+        protected = {p.resolve() for p in (self._source_path, self._stack_output_path) if p is not None}
+        if out_path.resolve() in protected:
+            QMessageBox.warning(
+                self,
+                "Ruta protegida",
+                "Elige un nombre nuevo para no sobrescribir el .SER original ni el apilado.",
+            )
+            return
+
+        cmap: ConfidenceColormap = (
+            "grayscale"
+            if self.colormap_combo.currentData() == self.COLORMAP_GRAYSCALE
+            else "heatmap"
+        )
+        self.export_confidence_btn.setEnabled(False)
+        self.status_label.setText(f"Exportando mapa de confianza a {out_path.name}...")
+        task = _ConfidenceExportTask(
+            self._confidence_full,
+            out_path,
+            colormap=cmap,
+            source_path=self._source_path,
+            metadata=self._metrics.to_dict() if self._metrics is not None else None,
+        )
+        task.signals.finished.connect(self._on_export_done)
+        task.signals.failed.connect(self._on_export_failed)
+        self._thread_pool.start(task)
+
+    def _on_export_done(self, filename: str) -> None:
+        self.export_confidence_btn.setEnabled(True)
+        self.status_label.setText(f"Mapa de confianza exportado: {filename}")
+
+    def _on_export_failed(self, error_msg: str) -> None:
+        self.export_confidence_btn.setEnabled(True)
+        self.status_label.setText(f"Error al exportar mapa de confianza: {error_msg}")
+        QMessageBox.critical(self, "Error al exportar mapa de confianza", error_msg)
+
+    def _apply_smooth_pass(self) -> None:
+        if self._pixmap_cached is not None and not self._pixmap_cached.isNull():
+            self.preview_pane.update_zoom(1.0, fit_to_view=True, smooth=True)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if self._pixmap_cached is not None and not self._pixmap_cached.isNull():
+            self.preview_pane.update_zoom(1.0, fit_to_view=True, smooth=False)
             self._smooth_scale_timer.start()

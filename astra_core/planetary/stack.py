@@ -36,6 +36,14 @@ from astra_core.planetary.color import (
     ColorBalanceResult,
     apply_color_balance,
 )
+from astra_core.planetary.drizzle import (
+    DEFAULT_DRIZZLE_PIXFRAC,
+    ConfidenceColormap,
+    DrizzleAccumulator,
+    DrizzleMetrics,
+    export_confidence_map,
+    validate_drizzle_params,
+)
 from astra_core.planetary.multipoint import (
     MultipointDiagnostics,
     MultipointStreamingStacker,
@@ -217,6 +225,9 @@ class PlanetaryPipelineResult:
     channel_order_converted: str | None = None
     multipoint_diagnostics: MultipointDiagnostics | None = None
     color_balance: ColorBalanceResult | None = None
+    confidence_map: np.ndarray | None = None
+    drizzle_metrics: DrizzleMetrics | None = None
+    confidence_output_path: Path | None = None
 
 
 def _build_provenance_path(output_path: Path) -> Path:
@@ -240,6 +251,11 @@ def run_planetary_pipeline(
     max_local_shift: int | None = None,
     color_balance: ColorBalanceMode = "none",
     color_gains: tuple[float, float, float] = (1.0, 1.0, 1.0),
+    drizzle_scale: float = 1.0,
+    drizzle_pixfrac: float = DEFAULT_DRIZZLE_PIXFRAC,
+    drizzle_fill_holes: bool = False,
+    export_confidence_path: Path | str | None = None,
+    confidence_colormap: ConfidenceColormap = "grayscale",
     progress_callback: ProgressCallback | None = None,
     cancel_check: CancelCheck | None = None,
 ) -> PlanetaryPipelineResult:
@@ -285,6 +301,15 @@ def run_planetary_pipeline(
         raise ValueError(
             f"color_balance inválido: {color_balance!r}. "
             f"Opciones válidas: {sorted(VALID_COLOR_BALANCE_MODES)}."
+        )
+
+    d_scale, d_pixfrac = validate_drizzle_params(drizzle_scale, drizzle_pixfrac)
+    use_drizzle = d_scale > 1.0
+    conf_out_path: Path | None = None
+    if export_confidence_path is not None:
+        conf_out_path = validate_derived_output_path(
+            export_confidence_path,
+            source_path=src_path,
         )
 
     effective_workers = resolve_worker_count(max_workers)
@@ -384,14 +409,70 @@ def run_planetary_pipeline(
         _check_cancelled(cancel_check, "align_stack")
         t_align_stack = time.perf_counter()
         ref_frame = reader.get_frame(selection.reference_index)
-        prepared_ref = prepare_phase_reference(ref_frame, color_id=header.color_id)
+        prepared_ref = prepare_phase_reference(
+            ref_frame,
+            color_id=header.color_id,
+            window="tukey" if use_drizzle else "hann",
+        )
 
         shifts: dict[int, ShiftEstimate] = {}
         align_warnings: list[str] = []
         selected_total = selection.selected_count
         mp_diagnostics: MultipointDiagnostics | None = None
+        confidence_map: np.ndarray | None = None
+        drizzle_metrics: DrizzleMetrics | None = None
+        drizzle_warnings: list[str] = []
 
-        if align_mode == "multipoint":
+        if use_drizzle:
+            del ref_frame
+            drizzle_acc = DrizzleAccumulator(
+                header.frame_shape,
+                scale=d_scale,
+                pixfrac=d_pixfrac,
+            )
+
+            for step_num, idx in enumerate(selection.selected_indices, start=1):
+                _check_cancelled(cancel_check, "align_stack")
+                frame = reader.get_frame(idx)
+                if idx == selection.reference_index:
+                    shift = ShiftEstimate(dy=0.0, dx=0.0, response=1.0)
+                else:
+                    shift = estimate_phase_shift_from_prepared(
+                        prepared_ref,
+                        frame,
+                        color_id=header.color_id,
+                        subpixel=True,
+                    )
+                had_overlap = drizzle_acc.add_frame(
+                    frame,
+                    dy=float(shift.dy),
+                    dx=float(shift.dx),
+                )
+                del frame
+                if not had_overlap:
+                    align_warnings.append(
+                        f"Frame {idx} quedó sin píxeles válidos tras desplazamiento subpíxel "
+                        f"({shift.dy:.3f}, {shift.dx:.3f})."
+                    )
+
+                shifts[idx] = shift
+                _emit_progress(
+                    progress_callback,
+                    "align_stack",
+                    step_num,
+                    selected_total,
+                    f"Drizzle {d_scale:.1f}x {step_num}/{selected_total} (frame #{idx})",
+                )
+
+            del prepared_ref
+            drizzle_res = drizzle_acc.finalize(fill_holes=drizzle_fill_holes)
+            stacked_image = drizzle_res.image
+            coverage_map = drizzle_res.weight_map
+            confidence_map = drizzle_res.confidence_map
+            drizzle_metrics = drizzle_res.metrics
+            drizzle_warnings.extend(drizzle_res.warnings)
+            frames_stacked_count = drizzle_acc.frame_count
+        elif align_mode == "multipoint":
             mp_stacker = MultipointStreamingStacker(
                 ref_frame,
                 color_id=header.color_id,
@@ -504,12 +585,15 @@ def run_planetary_pipeline(
         "spectrum_dtype": "complex64",
         "border_mode": "zero_masked_no_wrap",
     }
+    if use_drizzle:
+        align_params["subpixel"] = True
+        align_params["subpixel_method"] = "local_dft_parabolic"
     align_metrics: dict[str, Any] = {
         "aligned_count": len(shifts),
-        "dy_min": int(min(dy_values)),
-        "dy_max": int(max(dy_values)),
-        "dx_min": int(min(dx_values)),
-        "dx_max": int(max(dx_values)),
+        "dy_min": float(min(dy_values)) if use_drizzle else int(min(dy_values)),
+        "dy_max": float(max(dy_values)) if use_drizzle else int(max(dy_values)),
+        "dx_min": float(min(dx_values)) if use_drizzle else int(min(dx_values)),
+        "dx_max": float(max(dx_values)) if use_drizzle else int(max(dx_values)),
         "shifts": {
             str(idx): {"dy": est.dy, "dx": est.dx, "response": est.response}
             for idx, est in shifts.items()
@@ -531,9 +615,13 @@ def run_planetary_pipeline(
 
     provenance.add_operation(
         algorithm=(
-            "planetary_align_multipoint_fft"
-            if align_mode == "multipoint"
-            else "planetary_align_phase_correlation_fft"
+            "planetary_align_phase_correlation_subpixel_fft"
+            if use_drizzle
+            else (
+                "planetary_align_multipoint_fft"
+                if align_mode == "multipoint"
+                else "planetary_align_phase_correlation_fft"
+            )
         ),
         version=ASTRA_VERSION,
         parameters=align_params,
@@ -541,44 +629,68 @@ def run_planetary_pipeline(
         metrics=align_metrics,
     )
 
-    zero_coverage_pixels = int(np.count_nonzero(coverage_map == 0))
-    partial_coverage_pixels = int(
-        np.count_nonzero((coverage_map > 0) & (coverage_map < selection.selected_count))
-    )
-    stack_warnings: list[str] = []
-    if zero_coverage_pixels > 0:
-        stack_warnings.append(
-            f"{zero_coverage_pixels} píxeles con cobertura 0 (sin contribución de ningún frame)."
+    if use_drizzle and drizzle_metrics is not None:
+        stack_params: dict[str, Any] = {
+            "alignment_mode": align_mode,
+            "accumulator_dtype": "float64",
+            "coverage_normalization": True,
+            "variance_estimator": "weighted_welford_float64",
+            "drizzle_scale": d_scale,
+            "drizzle_pixfrac": d_pixfrac,
+            "drizzle_fill_holes": bool(drizzle_fill_holes),
+        }
+        if channel_order_converted is not None:
+            stack_params["channel_order_converted"] = channel_order_converted
+
+        stack_metrics = drizzle_metrics.to_dict()
+        stack_metrics["frames_stacked"] = frames_stacked_count
+
+        provenance.add_operation(
+            algorithm="planetary_stack_drizzle_float64",
+            version=ASTRA_VERSION,
+            parameters=stack_params,
+            warnings=drizzle_warnings,
+            metrics=stack_metrics,
         )
+    else:
+        zero_coverage_pixels = int(np.count_nonzero(coverage_map == 0))
+        partial_coverage_pixels = int(
+            np.count_nonzero((coverage_map > 0) & (coverage_map < selection.selected_count))
+        )
+        stack_warnings: list[str] = []
+        if zero_coverage_pixels > 0:
+            stack_warnings.append(
+                f"{zero_coverage_pixels} píxeles con cobertura 0 (sin contribución de ningún frame)."
+            )
 
-    stack_params: dict[str, Any] = {
-        "alignment_mode": align_mode,
-        "accumulator_dtype": "float64",
-        "coverage_normalization": True,
-    }
-    if align_mode == "multipoint":
-        stack_params["ap_apodization"] = "raised_cosine_2d_sin2"
-    if channel_order_converted is not None:
-        stack_params["channel_order_converted"] = channel_order_converted
+        stack_params = {
+            "alignment_mode": align_mode,
+            "accumulator_dtype": "float64",
+            "coverage_normalization": True,
+        }
+        if align_mode == "multipoint":
+            stack_params["ap_apodization"] = "raised_cosine_2d_sin2"
+        if channel_order_converted is not None:
+            stack_params["channel_order_converted"] = channel_order_converted
 
-    provenance.add_operation(
-        algorithm=(
-            "planetary_stack_multipoint_float64"
-            if align_mode == "multipoint"
-            else "planetary_stack_streaming_mean_float64"
-        ),
-        version=ASTRA_VERSION,
-        parameters=stack_params,
-        warnings=stack_warnings,
-        metrics={
-            "frames_stacked": frames_stacked_count,
-            "coverage_min": int(np.min(coverage_map)),
-            "coverage_max": int(np.max(coverage_map)),
-            "coverage_mean": float(np.mean(coverage_map)),
-            "partial_coverage_pixels": partial_coverage_pixels,
-            "zero_coverage_pixels": zero_coverage_pixels,
-        },
-    )
+        provenance.add_operation(
+            algorithm=(
+                "planetary_stack_multipoint_float64"
+                if align_mode == "multipoint"
+                else "planetary_stack_streaming_mean_float64"
+            ),
+            version=ASTRA_VERSION,
+            parameters=stack_params,
+            warnings=stack_warnings,
+            metrics={
+                "frames_stacked": frames_stacked_count,
+                "coverage_min": int(np.min(coverage_map)),
+                "coverage_max": int(np.max(coverage_map)),
+                "coverage_mean": float(np.mean(coverage_map)),
+                "partial_coverage_pixels": partial_coverage_pixels,
+                "zero_coverage_pixels": zero_coverage_pixels,
+            },
+        )
 
     if cb_mode != "none":
         provenance.add_operation(
@@ -593,18 +705,27 @@ def run_planetary_pipeline(
     _emit_progress(progress_callback, "export", 0, 2, f"Exportando {out_path.name}")
     t_export = time.perf_counter()
 
+    algo_tag = (
+        f"planetary_drizzle_{d_scale:.1f}x_v0.2"
+        if use_drizzle
+        else "planetary_baseline_v0.1"
+    )
     export_metadata: dict[str, Any] = {
-        "algorithm": "planetary_baseline_v0.1",
+        "algorithm": algo_tag,
         "keep_percent": selection.keep_percent,
         "frames_stacked": selection.selected_count,
         "source_sha256": provenance.input_sha256,
         "output_bit_depth": effective_bit_depth,
         "effective_endianness": effective_endianness,
     }
+    if use_drizzle:
+        export_metadata["drizzle_scale"] = d_scale
+        export_metadata["drizzle_pixfrac"] = d_pixfrac
     if channel_order_converted is not None:
         export_metadata["channel_order_converted"] = channel_order_converted
 
     saved_output: Path | None = None
+    saved_confidence: Path | None = None
     try:
         if is_tiff:
             saved_output = export_tiff(
@@ -621,6 +742,9 @@ def run_planetary_pipeline(
             extra_cards: dict[str, Any] = {}
             if channel_order_converted is not None:
                 extra_cards["CHORDER"] = ("RGB", "Converted from BGR->RGB on export")
+            if use_drizzle:
+                extra_cards["DRZSCALE"] = (float(d_scale), "Drizzle scale factor")
+                extra_cards["DRZPIXFR"] = (float(d_pixfrac), "Drizzle pixfrac parameter")
             saved_output = export_fits(
                 stacked_image,
                 out_path,
@@ -628,12 +752,21 @@ def run_planetary_pipeline(
                 input_bit_depth=header.pixel_depth_per_plane,
                 source_color_order="RGB",
                 source_path=src_path,
-                algorithm="planetary_baseline_v0.1",
+                algorithm=algo_tag,
                 keep_percent=selection.keep_percent,
                 source_sha256=provenance.input_sha256,
                 extra_cards=extra_cards,
             )
             export_algo = "export_fits"
+
+        if conf_out_path is not None and confidence_map is not None:
+            saved_confidence = export_confidence_map(
+                confidence_map,
+                conf_out_path,
+                colormap=confidence_colormap,
+                source_path=src_path,
+                metadata=drizzle_metrics.to_dict() if drizzle_metrics is not None else None,
+            )
 
         _emit_progress(progress_callback, "export", 1, 2, f"Imagen guardada: {saved_output.name}")
         _check_cancelled(cancel_check, "export")
@@ -648,6 +781,9 @@ def run_planetary_pipeline(
         }
         if channel_order_converted is not None:
             export_params["channel_order_converted"] = channel_order_converted
+        if saved_confidence is not None:
+            export_params["confidence_output_name"] = saved_confidence.name
+            export_params["confidence_colormap"] = confidence_colormap
 
         provenance.add_operation(
             algorithm=export_algo,
@@ -658,6 +794,8 @@ def run_planetary_pipeline(
     except PipelineCancelledError:
         if saved_output is not None and saved_output.exists():
             saved_output.unlink(missing_ok=True)
+        if saved_confidence is not None and saved_confidence.exists():
+            saved_confidence.unlink(missing_ok=True)
         if prov_path.exists():
             prov_path.unlink(missing_ok=True)
         raise
@@ -681,4 +819,7 @@ def run_planetary_pipeline(
         channel_order_converted=channel_order_converted,
         multipoint_diagnostics=mp_diagnostics,
         color_balance=cb_result,
+        confidence_map=confidence_map,
+        drizzle_metrics=drizzle_metrics,
+        confidence_output_path=saved_confidence,
     )

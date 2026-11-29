@@ -8,11 +8,16 @@ import numpy as np
 import pytest
 import tifffile
 
-from astra_core.io.export import export_png, export_tiff
+from astra_core.io.export import export_fits, export_png, export_tiff
+from astra_core.io.load import load_stacked_image
 from astra_core.planetary.align import apply_shift
-from astra_core.planetary.develop import develop_planetary_image
+from astra_core.planetary.develop import (
+    DevelopParams,
+    develop_planetary_image,
+    suggest_develop_params,
+)
 from astra_core.planetary.quality import score_frame_sharpness
-from astra_core.provenance.record import compute_sha256
+from astra_core.provenance.record import ProvenanceRecord, compute_sha256
 
 
 def _make_textured_lunar_rgb(size: int = 128) -> np.ndarray:
@@ -149,3 +154,535 @@ def test_develop_preview_1400px_float32_is_fast() -> None:
     assert res.image.shape == preview.shape
     # Umbral holgado para CI/laptop (< 250 ms), con objetivo real ~15-60 ms
     assert elapsed_ms < 250.0
+
+
+def test_black_point_gamma_determinism_and_provenance(tmp_path: Path) -> None:
+    """Verifica rango válido, determinismo exacto y registro en .provenance.json de black_point y gamma."""
+    img = _make_textured_lunar_rgb(128)
+    # Elevar el fondo gris a ~6000 ADU (~0.091)
+    gray_sky = np.clip(img + 4800.0, 0.0, 65535.0)
+
+    r1 = develop_planetary_image(gray_sky, black_point=0.08, gamma=1.35, highlight_protection=0.2)
+    r2 = develop_planetary_image(gray_sky, black_point=0.08, gamma=1.35, highlight_protection=0.2)
+    assert np.array_equal(r1.image, r2.image)
+    assert float(np.min(r1.image)) >= 0.0
+    assert float(np.max(r1.image)) <= 65535.0
+    # El cielo gris (esquina) se oscurece notablemente con black_point=0.08
+    assert float(np.mean(r1.image[:10, :10])) < float(np.mean(gray_sky[:10, :10])) * 0.45
+
+    # Gamma > 1 aclara los tonos medios respecto a gamma = 1
+    r_lin = develop_planetary_image(img, black_point=0.0, gamma=1.0)
+    r_gam = develop_planetary_image(img, black_point=0.0, gamma=1.5)
+    assert float(np.mean(r_gam.image[48:80, 48:80])) > float(np.mean(r_lin.image[48:80, 48:80]))
+
+    # Validación estricta de rangos
+    with pytest.raises(ValueError):
+        develop_planetary_image(img, black_point=-0.01)
+    with pytest.raises(ValueError):
+        develop_planetary_image(img, black_point=0.30)
+    with pytest.raises(ValueError):
+        develop_planetary_image(img, gamma=0.40)
+    with pytest.raises(ValueError):
+        develop_planetary_image(img, gamma=2.50)
+
+    # Registro en .provenance.json
+    prov_dict = r1.to_provenance_dict()
+    assert prov_dict["black_point"] == pytest.approx(0.08)
+    assert prov_dict["gamma"] == pytest.approx(1.35)
+
+    src_file = tmp_path / "dummy.tiff"
+    export_tiff(gray_sky, src_file, bit_depth=16, input_bit_depth=16)
+    prov = ProvenanceRecord.from_input_file(src_file)
+    prov.add_operation("planetary_develop", "0.2.0", parameters=prov_dict)
+    saved_prov = prov.save_json(tmp_path / "dummy.provenance.json")
+    assert '"black_point": 0.08' in saved_prov.read_text(encoding="utf-8")
+    assert '"gamma": 1.35' in saved_prov.read_text(encoding="utf-8")
+
+
+def test_suggest_develop_params_color_cast_rgb_dispersion_and_pure_noise() -> None:
+    """Valida auto-revelado científico: dominante magenta, dispersión RGB y protección en ruido puro."""
+    rng = np.random.default_rng(20261129)
+    clean = _make_textured_lunar_rgb(128)
+
+    # 1) Escena con dominante magenta (R y B elevados, G bajo) + dispersión RGB de 2 px + fondo gris
+    tinted = clean.copy()
+    tinted[:, :, 0] = np.clip(tinted[:, :, 0] * 1.25 + 3500.0, 0.0, 65535.0)
+    tinted[:, :, 1] = np.clip(tinted[:, :, 1] * 0.72 + 3000.0, 0.0, 65535.0)
+    tinted[:, :, 2] = np.clip(tinted[:, :, 2] * 1.20 + 3500.0, 0.0, 65535.0)
+    tinted[:, :, 0] = apply_shift(tinted[:, :, 0], dy=2, dx=-1)
+    tinted[:, :, 2] = apply_shift(tinted[:, :, 2], dy=-1, dx=2)
+
+    params, diag = suggest_develop_params(tinted)
+    assert isinstance(params, DevelopParams)
+    assert params.rgb_align is True
+    assert params.auto_neutralize_color is True
+    assert diag["rgb_dispersion_px"] > 1.0
+    assert params.detail_strength > 0.3
+    # Las ganancias sugeridas deben impulsar G respecto a R/B para corregir la dominante magenta
+    assert params.color_gains[1] > params.color_gains[0]
+    assert params.color_gains[1] > params.color_gains[2]
+
+    # En monocromo con cielo gris elevado (sin neutralización RGB), sí sugiere black_point > 0
+    gray_sky_mono = np.clip(clean[:, :, 1] + 5000.0, 0.0, 65535.0)
+    mono_params, _ = suggest_develop_params(gray_sky_mono)
+    assert mono_params.black_point > 0.0
+
+    # Aplicar parámetros sugeridos reduce drásticamente la dominante magenta en el disco
+    dev = develop_planetary_image(tinted, **params.to_kwargs())
+    disk = (slice(48, 80), slice(48, 80))
+    cast_before = abs(float(np.mean(tinted[disk][:, :, 0])) - float(np.mean(tinted[disk][:, :, 1])))
+    cast_after = abs(float(np.mean(dev.image[disk][:, :, 0])) - float(np.mean(dev.image[disk][:, :, 1])))
+    assert cast_after < cast_before * 0.35
+
+    # Determinismo exacto
+    params2, diag2 = suggest_develop_params(tinted)
+    assert params == params2
+    assert diag == diag2
+
+    # 2) Imagen puramente ruidosa: NO debe sobre-enfocar (detail_strength == 0.0)
+    pure_noise = np.clip(rng.normal(20000.0, 4000.0, size=(128, 128)), 0.0, 65535.0)
+    noise_params, noise_diag = suggest_develop_params(pure_noise)
+    assert noise_params.detail_strength == 0.0
+    assert noise_diag["structure_snr"] < 0.70
+
+
+def test_load_stacked_image_tiff16_and_fits_roundtrip(tmp_path: Path) -> None:
+    """Verifica carga fiel y sin modificación en disco de TIFF 16-bit y FITS exportados por ASTRA."""
+    rgb = _make_textured_lunar_rgb(64)
+    tiff_path = export_tiff(rgb, tmp_path / "moon_stack.tiff", bit_depth=16, input_bit_depth=16)
+    fits_path = export_fits(rgb, tmp_path / "moon_stack.fits", bit_depth=32, input_bit_depth=16)
+
+    sha_tiff_before = compute_sha256(tiff_path)
+    sha_fits_before = compute_sha256(fits_path)
+
+    loaded_tiff = load_stacked_image(tiff_path)
+    assert loaded_tiff.format == "tiff"
+    assert loaded_tiff.bit_depth == 16
+    assert loaded_tiff.image.dtype == np.uint16
+    assert loaded_tiff.image.shape == (64, 64, 3)
+    assert loaded_tiff.sha256 == sha_tiff_before
+    assert np.allclose(loaded_tiff.image.astype(np.float64), np.rint(rgb), atol=1.0)
+
+    loaded_fits = load_stacked_image(fits_path)
+    assert loaded_fits.format == "fits"
+    assert loaded_fits.bit_depth == 32
+    assert loaded_fits.image.dtype == np.float32
+    assert loaded_fits.image.shape == (64, 64, 3)
+    assert loaded_fits.sha256 == sha_fits_before
+    assert np.allclose(loaded_fits.image.astype(np.float64), rgb, atol=1e-2)
+
+    # Inmutabilidad absoluta de los archivos originales en disco
+    assert compute_sha256(tiff_path) == sha_tiff_before
+    assert compute_sha256(fits_path) == sha_fits_before
+
+
+def test_magenta_raw_neutralization_and_mineral_sky_protection() -> None:
+    """Verifica eliminación total de tinte magenta PIPP/RAW en cielo + disco y protección de cielo en Luna Mineral."""
+    clean = _make_textured_lunar_rgb(128)
+    # Simular TIFF 16-bit PIPP/RAW sin balancear: pedestal magenta en cielo + dominante magenta fuerte en la Luna
+    raw_magenta = np.empty_like(clean)
+    raw_magenta[:, :, 0] = np.clip((clean[:, :, 0] - 1200.0) * 1.35 + 4800.0, 0.0, 65535.0)
+    raw_magenta[:, :, 1] = np.clip((clean[:, :, 1] - 1200.0) * 0.70 + 1800.0, 0.0, 65535.0)
+    raw_magenta[:, :, 2] = np.clip((clean[:, :, 2] - 1200.0) * 1.25 + 4400.0, 0.0, 65535.0)
+
+    sky = (slice(2, 18), slice(2, 18))
+    disk = (slice(48, 80), slice(48, 80))
+
+    # 1) Preset Luna Mineral completo con auto_neutralize_color=True
+    res = develop_planetary_image(
+        raw_magenta,
+        auto_neutralize_color=True,
+        detail_strength=0.9,
+        mineral_saturation=3.5,
+        highlight_protection=0.35,
+    )
+    sky_r = float(np.mean(res.image[sky][:, :, 0]))
+    sky_g = float(np.mean(res.image[sky][:, :, 1]))
+    sky_b = float(np.mean(res.image[sky][:, :, 2]))
+    # El cielo oscuro queda estrictamente neutro (antes tenía ~3000 ADU de exceso magenta)
+    assert abs(sky_r - sky_g) < 60.0
+    assert abs(sky_b - sky_g) < 60.0
+
+    # El disco lunar queda balanceado (sin dominante magenta global)
+    disk_r = float(np.mean(res.image[disk][:, :, 0]))
+    disk_g = float(np.mean(res.image[disk][:, :, 1]))
+    disk_b = float(np.mean(res.image[disk][:, :, 2]))
+    assert abs(disk_r - disk_g) < disk_g * 0.08
+    assert abs(disk_b - disk_g) < disk_g * 0.08
+
+    # Diferencia mineral real preservada (mare azulado más azul que región ocre)
+    mare_br = float(res.image[54, 52, 2] - res.image[54, 52, 0])
+    ochre_br = float(res.image[76, 76, 2] - res.image[76, 76, 0])
+    assert mare_br > ochre_br + 1000.0
+
+    # Trazabilidad en provenance
+    prov = res.to_provenance_dict()
+    assert prov["auto_neutralize_color"] is True
+    assert "color_gains" in prov
+    assert "neutralize_bg_pedestal" in prov
+
+    # 2) Incluso con auto_neutralize_color=False, Luna Mineral NO amplifica el tinte del cielo oscuro
+    res_no_neut = develop_planetary_image(
+        raw_magenta,
+        auto_neutralize_color=False,
+        mineral_saturation=4.0,
+    )
+    sky_cast_before = abs(
+        float(np.mean(raw_magenta[sky][:, :, 0])) - float(np.mean(raw_magenta[sky][:, :, 1]))
+    )
+    sky_cast_after = abs(
+        float(np.mean(res_no_neut.image[sky][:, :, 0])) - float(np.mean(res_no_neut.image[sky][:, :, 1]))
+    )
+    assert sky_cast_after <= sky_cast_before * 1.05
+
+
+def test_bright_magenta_sky_no_green_cast_after_neutralization() -> None:
+    """Regresión: cielo magenta brillante (R=0.35, G=0.15, B=0.35) nunca debe volverse verde."""
+    size = 128
+    yy, xx = np.mgrid[0:size, 0:size]
+    cy, cx = size / 2.0, size / 2.0
+    r = np.sqrt((yy - cy) ** 2 + (xx - cx) ** 2)
+    disk = r <= 36.0
+
+    # Escena normalizada [0, 1] llevada a rango 16-bit [0, 65535]:
+    # Cielo con pedestal magenta alto distinto de cero en los 3 canales (R=0.35, G=0.15, B=0.35)
+    # + borde negro 0 de alineación en 2 px exteriores (caso real PIPP/AutoStakkert)
+    # + Luna con G más bajo que R y B
+    rng = np.random.default_rng(20261129)
+    img_norm = np.zeros((size, size, 3), dtype=np.float64)
+    img_norm[:, :, 0] = 0.35 + rng.normal(0.0, 0.002, size=(size, size))
+    img_norm[:, :, 1] = 0.15 + rng.normal(0.0, 0.002, size=(size, size))
+    img_norm[:, :, 2] = 0.35 + rng.normal(0.0, 0.002, size=(size, size))
+
+    lunar_relief = 0.34 + 0.08 * np.cos(r * 0.45) + 0.05 * np.sin((yy - cy) * 0.5)
+    img_norm[disk, 0] += lunar_relief[disk] * 1.15
+    img_norm[disk, 1] += lunar_relief[disk] * 0.65
+    img_norm[disk, 2] += lunar_relief[disk] * 1.10
+
+    # Borde negro exacto de 2 px (como padding de apilado)
+    img_norm[:2, :, :] = 0.0
+    img_norm[-2:, :, :] = 0.0
+    img_norm[:, :2, :] = 0.0
+    img_norm[:, -2:, :] = 0.0
+
+    img_16 = np.clip(img_norm * 65535.0, 0.0, 65535.0)
+    sky_roi = (slice(4, 22), slice(4, 22))
+    moon_roi = (slice(48, 80), slice(48, 80))
+
+    # Dominante inicial en la Luna (en unidades normalizadas [0, 1])
+    moon_before = np.mean(img_16[moon_roi] / 65535.0, axis=(0, 1))
+    moon_rg_before = abs(float(moon_before[0] - moon_before[1]))
+    moon_bg_before = abs(float(moon_before[2] - moon_before[1]))
+
+    # Probar los 3 modos reales: Equilibrado, Luna Mineral y Auto-revelado
+    auto_params, _ = suggest_develop_params(img_16)
+    configs = {
+        "balanced": {
+            "auto_neutralize_color": True,
+            "detail_strength": 0.75,
+            "highlight_protection": 0.25,
+        },
+        "mineral_moon": {
+            "auto_neutralize_color": True,
+            "detail_strength": 0.90,
+            "mineral_saturation": 3.50,
+            "highlight_protection": 0.35,
+        },
+        "auto_develop": auto_params.to_kwargs(),
+    }
+
+    for mode_name, kwargs in configs.items():
+        res = develop_planetary_image(img_16, **kwargs)
+        out_norm = res.image / 65535.0
+
+        sky_rgb = np.mean(out_norm[sky_roi], axis=(0, 1))
+        moon_rgb = np.mean(out_norm[moon_roi], axis=(0, 1))
+
+        # 1) Cielo oscuro y estrictamente neutro (cero tinte verde, cero tinte magenta)
+        assert float(np.mean(sky_rgb)) < 0.02, f"{mode_name}: cielo demasiado brillante ({sky_rgb})"
+        assert abs(float(sky_rgb[1] - sky_rgb[0])) < 0.005, f"{mode_name}: tinte G-R en cielo ({sky_rgb})"
+        assert abs(float(sky_rgb[1] - sky_rgb[2])) < 0.005, f"{mode_name}: tinte G-B en cielo ({sky_rgb})"
+
+        # 2) Luna neutra (>85% reducción de dominante) y señal preservada
+        moon_rg_after = abs(float(moon_rgb[0] - moon_rgb[1]))
+        moon_bg_after = abs(float(moon_rgb[2] - moon_rgb[1]))
+        assert moon_rg_after < moon_rg_before * 0.15, (
+            f"{mode_name}: dominante R-G no reducida >85% ({moon_rg_before:.4f} -> {moon_rg_after:.4f})"
+        )
+        assert moon_bg_after < moon_bg_before * 0.15, (
+            f"{mode_name}: dominante B-G no reducida >85% ({moon_bg_before:.4f} -> {moon_bg_after:.4f})"
+        )
+        assert float(np.mean(moon_rgb)) > 0.20, f"{mode_name}: señal lunar aplastada ({moon_rgb})"
+
+
+def test_extreme_raw_pipp_magenta_3_8x_neutralized_across_all_profiles() -> None:
+    """Regresión extrema: cielo magenta (0.30, 0.05, 0.30) + Luna con desfase 3.8x entre R/B y G."""
+    size = 128
+    yy, xx = np.mgrid[0:size, 0:size]
+    cy, cx = size / 2.0, size / 2.0
+    r = np.sqrt((yy - cy) ** 2 + (xx - cx) ** 2)
+    disk = r <= 36.0
+
+    rng = np.random.default_rng(20261130)
+    img_norm = np.zeros((size, size, 3), dtype=np.float64)
+    # Cielo magenta extremo (R=0.30, G=0.05, B=0.30) con ruido suave
+    img_norm[:, :, 0] = 0.30 + rng.normal(0.0, 0.0015, size=(size, size))
+    img_norm[:, :, 1] = 0.05 + rng.normal(0.0, 0.0015, size=(size, size))
+    img_norm[:, :, 2] = 0.30 + rng.normal(0.0, 0.0015, size=(size, size))
+
+    # Señal lunar neta con desfase ~3.8x (R=+0.42, G=+0.11, B=+0.40) + relieve fino
+    relief_mod = 1.0 + 0.18 * np.cos(r * 0.45) + 0.10 * np.sin((yy - cy) * 0.5)
+    img_norm[disk, 0] += 0.42 * relief_mod[disk]
+    img_norm[disk, 1] += 0.11 * relief_mod[disk]
+    img_norm[disk, 2] += 0.40 * relief_mod[disk]
+
+    img_16 = np.clip(img_norm * 65535.0, 0.0, 65535.0)
+    sky_roi = (slice(4, 22), slice(4, 22))
+    moon_roi = (slice(48, 80), slice(48, 80))
+
+    auto_params, _ = suggest_develop_params(img_16)
+    profiles = {
+        "balanced": {
+            "auto_neutralize_color": True,
+            "detail_strength": 0.75,
+            "highlight_protection": 0.25,
+        },
+        "max_detail": {
+            "auto_neutralize_color": True,
+            "detail_strength": 1.50,
+            "highlight_protection": 0.45,
+        },
+        "mineral_moon": {
+            "auto_neutralize_color": True,
+            "detail_strength": 0.90,
+            "mineral_saturation": 3.50,
+            "highlight_protection": 0.35,
+        },
+        "auto_develop": auto_params.to_kwargs(),
+    }
+
+    for name, kwargs in profiles.items():
+        res = develop_planetary_image(img_16, **kwargs)
+        out_norm = res.image / 65535.0
+
+        sky_rgb = np.mean(out_norm[sky_roi], axis=(0, 1))
+        moon_med = np.median(out_norm[moon_roi], axis=(0, 1))
+
+        # 1) Cielo estrictamente negro neutro
+        assert float(np.mean(sky_rgb)) < 0.01, f"{name}: cielo brillante ({sky_rgb})"
+        assert abs(float(sky_rgb[0] - sky_rgb[1])) < 0.005, f"{name}: cielo R-G ({sky_rgb})"
+        assert abs(float(sky_rgb[2] - sky_rgb[1])) < 0.005, f"{name}: cielo B-G ({sky_rgb})"
+
+        # 2) Luna estrictamente neutra (< 3% desviación relativa incluso con Luna Mineral 3.5x)
+        med_r, med_g, med_b = float(moon_med[0]), float(moon_med[1]), float(moon_med[2])
+        assert med_g > 0.15, f"{name}: señal lunar demasiado baja ({moon_med})"
+        assert abs(med_r - med_g) / med_g < 0.03, (
+            f"{name}: morado residual R vs G ({med_r:.4f} vs {med_g:.4f})"
+        )
+        assert abs(med_b - med_g) / med_g < 0.03, (
+            f"{name}: morado residual B vs G ({med_b:.4f} vs {med_g:.4f})"
+        )
+
+
+def test_dark_14bit_in_16bit_with_hot_pixels_and_near_saturation_moon() -> None:
+    """Regresión para 2 casos borde reales que rompían object_mask y devolvían (1,1,1):
+    1) TIFF lineal oscuro (14-bit en contenedor 16-bit) + hot pixels aislados en 1.0.
+    2) Luna muy brillante cerca de saturación (R/B ~ 0.96, G ~ 0.25) + cielo magenta.
+    """
+    size = 128
+    yy, xx = np.mgrid[0:size, 0:size]
+    cy, cx = size / 2.0, size / 2.0
+    r = np.sqrt((yy - cy) ** 2 + (xx - cx) ** 2)
+    disk = r <= 36.0
+    sky_roi = (slice(4, 22), slice(4, 22))
+    moon_roi = (slice(48, 80), slice(48, 80))
+
+    # --- Caso 1: TIFF lineal oscuro (14-bit sin escalar en 16-bit) + hot pixels en 1.0 ---
+    rng = np.random.default_rng(20261201)
+    dark_norm = np.zeros((size, size, 3), dtype=np.float64)
+    dark_norm[:, :, 0] = 0.015 + rng.normal(0.0, 0.0005, size=(size, size))
+    dark_norm[:, :, 1] = 0.004 + rng.normal(0.0, 0.0005, size=(size, size))
+    dark_norm[:, :, 2] = 0.014 + rng.normal(0.0, 0.0005, size=(size, size))
+    relief = 1.0 + 0.15 * np.cos(r * 0.4)
+    dark_norm[disk, 0] += 0.065 * relief[disk]  # R total ~ 0.08
+    dark_norm[disk, 1] += 0.016 * relief[disk]  # G total ~ 0.02
+    dark_norm[disk, 2] += 0.066 * relief[disk]  # B total ~ 0.08
+
+    # Inyectar 25 hot pixels aislados en 1.0 (65535 ADU)
+    for hy, hx in zip(rng.integers(0, size, 25), rng.integers(0, size, 25), strict=True):
+        dark_norm[hy, hx, :] = 1.0
+
+    dark_16 = np.clip(dark_norm * 65535.0, 0.0, 65535.0).astype(np.uint16)
+    res_dark = develop_planetary_image(dark_16, auto_neutralize_color=True, max_value=65535.0)
+    assert res_dark.parameters["color_gains"] != [1.0, 1.0, 1.0]
+    assert res_dark.parameters["neutralize_mask_fraction"] > 0.0
+    out_dark = res_dark.image / 65535.0
+    sky_dark = np.mean(out_dark[sky_roi], axis=(0, 1))
+    moon_dark = np.median(out_dark[moon_roi], axis=(0, 1))
+    assert float(np.mean(sky_dark)) < 0.01
+    assert abs(float(sky_dark[0] - sky_dark[1])) < 0.005
+    assert abs(float(moon_dark[0] - moon_dark[1])) / float(moon_dark[1]) < 0.05
+    assert abs(float(moon_dark[2] - moon_dark[1])) / float(moon_dark[1]) < 0.05
+
+    # --- Caso 2: Luna muy brillante con R/B cerca de saturación (0.965) y G bajo (0.25) ---
+    bright_norm = np.zeros((size, size, 3), dtype=np.float64)
+    bright_norm[:, :, 0] = 0.22 + rng.normal(0.0, 0.001, size=(size, size))
+    bright_norm[:, :, 1] = 0.06 + rng.normal(0.0, 0.001, size=(size, size))
+    bright_norm[:, :, 2] = 0.21 + rng.normal(0.0, 0.001, size=(size, size))
+    bright_norm[disk, 0] = np.clip(0.965 + 0.010 * np.cos(r[disk] * 0.4), 0.0, 0.99)
+    bright_norm[disk, 1] = np.clip(0.250 + 0.008 * np.cos(r[disk] * 0.4), 0.0, 0.99)
+    bright_norm[disk, 2] = np.clip(0.965 + 0.010 * np.cos(r[disk] * 0.4), 0.0, 0.99)
+
+    bright_16 = np.clip(bright_norm * 65535.0, 0.0, 65535.0).astype(np.uint16)
+    res_bright = develop_planetary_image(
+        bright_16,
+        auto_neutralize_color=True,
+        mineral_saturation=3.5,
+        max_value=65535.0,
+    )
+    assert res_bright.parameters["color_gains"] != [1.0, 1.0, 1.0]
+    assert res_bright.parameters["neutralize_mask_tier"] == "relaxed_995"
+    out_bright = res_bright.image / 65535.0
+    sky_bright = np.mean(out_bright[sky_roi], axis=(0, 1))
+    moon_bright = np.median(out_bright[moon_roi], axis=(0, 1))
+    assert float(np.mean(sky_bright)) < 0.01
+    assert abs(float(sky_bright[0] - sky_bright[1])) < 0.005
+    assert abs(float(moon_bright[0] - moon_bright[1])) / float(moon_bright[1]) < 0.05
+    assert abs(float(moon_bright[2] - moon_bright[1])) / float(moon_bright[1]) < 0.05
+
+
+def test_real_pipp_high_pedestal_sky_low_contrast_moon_neutralization() -> None:
+    """Regresión exacta de TIFF lunar real PIPP/RAW: cielo alto (~30k/21.7k/31.9k) y Luna +6.5k/+2.8k/+6.8k.
+
+    En este caso ``p15_lum / p95_lum ≈ 0.86 > 0.78``, pero el cielo forma una meseta plana
+    (``dark_mad << span``) que debe detectarse y restarse por canal antes de balancear la Luna.
+    """
+    size = 128
+    yy, xx = np.mgrid[0:size, 0:size]
+    cy, cx = size / 2.0, size / 2.0
+    r = np.sqrt((yy - cy) ** 2 + (xx - cx) ** 2)
+    disk = r <= 32.0  # ~20% del frame, igual que la captura lunar real
+
+    rng = np.random.default_rng(20261202)
+    img = np.zeros((size, size, 3), dtype=np.float64)
+    img[:, :, 0] = 30400.0 + rng.normal(0.0, 45.0, size=(size, size))
+    img[:, :, 1] = 21768.0 + rng.normal(0.0, 35.0, size=(size, size))
+    img[:, :, 2] = 31902.0 + rng.normal(0.0, 45.0, size=(size, size))
+
+    relief = 1.0 + 0.25 * np.cos(r * 0.45) + 0.15 * np.sin((yy - cy) * 0.5)
+    img[disk, 0] += 7000.0 * relief[disk]
+    img[disk, 1] += 3000.0 * relief[disk]
+    img[disk, 2] += 7200.0 * relief[disk]
+    img_16 = np.clip(img, 0.0, 65535.0).astype(np.uint16)
+
+    sky_roi = (slice(4, 22), slice(4, 22))
+    moon_roi = (slice(50, 78), slice(50, 78))
+
+    res = develop_planetary_image(
+        img_16,
+        auto_neutralize_color=True,
+        detail_strength=0.75,
+        highlight_protection=0.25,
+        max_value=65535.0,
+    )
+    # Debe detectar el cielo alto (bg_pedestal > 20000 ADU, no [0, 0, 0]) y aplicar ganancias ~2.3x en G/R
+    bg = res.parameters["neutralize_bg_pedestal"]
+    gains = res.parameters["color_gains"]
+    assert bg[0] > 29000.0 and bg[1] > 20000.0 and bg[2] > 30000.0
+    assert gains[1] / gains[0] > 2.0
+
+    sky_med = np.median(res.image[sky_roi], axis=(0, 1))
+    moon_med = np.median(res.image[moon_roi], axis=(0, 1))
+    assert float(np.max(sky_med)) < 200.0
+    assert abs(float(moon_med[0] - moon_med[1])) / float(moon_med[1]) < 0.05
+    assert abs(float(moon_med[2] - moon_med[1])) / float(moon_med[1]) < 0.05
+
+
+def test_white_point_compressed_moon_mineral_mask_and_provenance(tmp_path: Path) -> None:
+    """Regresión: Luna comprimida (~0.08 tras restar cielo alto) con mares azulados y tierras ocres 3%."""
+    size = 128
+    yy, xx = np.mgrid[0:size, 0:size]
+    cy, cx = size / 2.0, size / 2.0
+    r = np.sqrt((yy - cy) ** 2 + (xx - cx) ** 2)
+    disk = r <= 34.0
+    blue_mare = ((yy - (cy - 10)) ** 2 + (xx - (cx - 10)) ** 2) <= 10.0**2
+    ochre_highland = ((yy - (cy + 10)) ** 2 + (xx - (cx + 10)) ** 2) <= 10.0**2
+
+    rng = np.random.default_rng(20261203)
+    img_norm = np.zeros((size, size, 3), dtype=np.float64)
+    # Cielo con pedestal alto (~0.48) + ruido fino
+    img_norm[:, :, 0] = 0.48 + rng.normal(0.0, 0.0005, size=(size, size))
+    img_norm[:, :, 1] = 0.34 + rng.normal(0.0, 0.0005, size=(size, size))
+    img_norm[:, :, 2] = 0.49 + rng.normal(0.0, 0.0005, size=(size, size))
+
+    # Señal lunar neta comprimida (~0.08 sobre el cielo) con sutil contraste mineral del 3%
+    relief = 0.08 * (1.0 + 0.18 * np.cos(r * 0.45))
+    img_norm[disk, 0] += relief[disk] * 1.10
+    img_norm[disk, 1] += relief[disk] * 0.65
+    img_norm[disk, 2] += relief[disk] * 1.08
+
+    # Mares azulados (+3% B, -3% R) y tierras altas ocres (+3% R, -3% B)
+    img_norm[blue_mare, 2] += 0.0024
+    img_norm[blue_mare, 0] -= 0.0024
+    img_norm[ochre_highland, 0] += 0.0024
+    img_norm[ochre_highland, 2] -= 0.0024
+
+    img_16 = np.clip(img_norm * 65535.0, 0.0, 65535.0).astype(np.uint16)
+    sky_roi = (slice(4, 20), slice(4, 20))
+
+    # 1) suggest_develop_params sugiere white_point < 0.5 sobre señal comprimida
+    sug_params, sug_diag = suggest_develop_params(img_16, max_value=65535.0)
+    assert sug_params.white_point < 0.50
+    assert sug_diag["white_point"] == pytest.approx(sug_params.white_point)
+    assert sug_diag["p995_effective"] < 0.25
+
+    # Sobre una imagen bien expuesta (p99.5 > 0.75), suggest_develop_params mantiene white_point == 1.0
+    well_exposed = _make_textured_lunar_rgb(128)
+    well_exposed = np.clip(well_exposed * 1.5, 0.0, 65535.0)
+    well_params, _ = suggest_develop_params(well_exposed, max_value=65535.0)
+    assert well_params.white_point == pytest.approx(1.0)
+
+    # 2) Aplicar white_point + Luna Mineral recupera brillo real sin recortar altas luces ni colorear el cielo
+    res_raw_neut = develop_planetary_image(
+        img_16,
+        auto_neutralize_color=True,
+        white_point=1.0,
+        mineral_saturation=1.0,
+        max_value=65535.0,
+    )
+    res_wp_mineral = develop_planetary_image(
+        img_16,
+        auto_neutralize_color=True,
+        white_point=sug_params.white_point,
+        mineral_saturation=3.5,
+        highlight_protection=0.25,
+        max_value=65535.0,
+    )
+    out_raw = res_raw_neut.image / 65535.0
+    out_wp = res_wp_mineral.image / 65535.0
+
+    # Brillo lunar real recuperado (> 3x más brillante) sin saturar cráteres (< 0.99)
+    assert float(np.median(out_wp[disk])) > float(np.median(out_raw[disk])) * 3.0
+    assert float(np.max(out_wp)) < 0.99
+
+    # Cielo negro sigue estrictamente neutro sin ruido de color amplificado
+    sky_rgb = np.mean(out_wp[sky_roi], axis=(0, 1))
+    assert float(np.mean(sky_rgb)) < 0.02
+    assert abs(float(sky_rgb[0] - sky_rgb[1])) < 0.005
+    assert abs(float(sky_rgb[2] - sky_rgb[1])) < 0.005
+
+    # Contraste mineral (B - R) en mare azulado vs tierra alta ocre claramente realzado
+    mare_br_base = float(np.mean(out_raw[blue_mare, 2] - out_raw[blue_mare, 0]))
+    ochre_br_base = float(np.mean(out_raw[ochre_highland, 2] - out_raw[ochre_highland, 0]))
+    mare_br_min = float(np.mean(out_wp[blue_mare, 2] - out_wp[blue_mare, 0]))
+    ochre_br_min = float(np.mean(out_wp[ochre_highland, 2] - out_wp[ochre_highland, 0]))
+    assert (mare_br_min - ochre_br_min) > (mare_br_base - ochre_br_base) * 5.0
+
+    # 3) Trazabilidad de white_point en .provenance.json
+    prov_dict = res_wp_mineral.to_provenance_dict()
+    assert prov_dict["white_point"] == pytest.approx(sug_params.white_point)
+    src_tiff = export_tiff(img_16, tmp_path / "compressed_moon.tiff", bit_depth=16, input_bit_depth=16)
+    prov = ProvenanceRecord.from_input_file(src_tiff)
+    prov.add_operation("planetary_develop", "0.2.0", parameters=prov_dict)
+    saved_prov = prov.save_json(tmp_path / "compressed_moon.provenance.json")
+    assert f'"white_point": {sug_params.white_point}' in saved_prov.read_text(encoding="utf-8")
