@@ -4,6 +4,37 @@ Todos los cambios notables en **ASTRA** se documentan en este archivo.
 
 El formato está basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y este proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 
+## [0.2.1] - 2026-12-19 (Color Avanzado, Histograma RGB en vivo, Deshacer/Rehacer, Presets `.json` y CI/CD)
+
+### Añadido
+- **Controles deterministas de color estilo Lightroom (`astra_core/planetary/develop.py`):**
+  - Añadidos a `DevelopParams` y `develop_planetary_image` (neutros en `0.0` por defecto, rango `[-100.0, +100.0]`, 100% vectorizados en `float32` sin dependencias nuevas):
+    - **`temperature` y `tint`:** ajuste multiplicativo suave preservando luminancia Rec.709 y manteniendo el cielo negro en `0.0`.
+    - **`vibrance`:** intensidad inteligente inversamente proporcional a la saturación existente en cada píxel, modulada por la máscara anti-cielo adaptativa.
+    - **Saturación selectiva por banda (preservando matiz/hue):** `sat_red_ochre` (centro `15°`), `sat_yellow` (centro `55°`) y `sat_blue_cyan` (centro `210°`) mediante ventanas angulares suaves coseno² con protección de cielo negro.
+  - Orden determinista de 8 etapas: RGB Align → Neutralización de color → Niveles (`black_point`/`white_point`) → Temperatura & Matiz → Wavelets → Gamma & Altas luces → Luna Mineral → Intensidad (*Vibrance*) y Saturación selectiva por banda.
+  - Registro completo en `DevelopResult.parameters` y `.provenance.json`, incluyendo `selective_color_applied: bool`.
+- **Histograma RGB y serialización de presets de usuario (`astra_core/planetary/develop.py`):**
+  - `compute_rgb_histogram(image, bins=256)`: cálculo vectorizado con `np.bincount` devolviendo canales `r`, `g`, `b`, luminancia `l` y porcentajes de recorte `clipped_low_pct` / `clipped_high_pct` (`>= 0.995`).
+  - `develop_params_to_preset_dict` y `develop_params_from_preset_dict` (`schema: "astra_develop_preset_v1"`): serialización/validación segura con defaults, ignorado de campos desconocidos, acotado con `clip` a rangos científicos y `ValueError` descriptivo ante JSON inválido.
+- **Sección desplegable `Color avanzado`, Histograma RGB en vivo, Undo/Redo y Presets `.json` (`astra_ui/viewer.py`):**
+  - Nuevo widget compacto `_RgbHistogramWidget` (`74 px`, `QPainter`, sin `matplotlib`) con compresión logarítmica `log1p`, curvas suaves semitransparentes R/G/B (o gris en monocromo), líneas verticales de `P. negro`/`P. blanco`, aviso `Clip X.X%` cuando `clipped_high_pct > 0.1%` y cálculo en hilo secundario sin bloquear la UI.
+  - Historial determinista **Deshacer / Rehacer** (`undo_stack` / `redo_stack`, máx. 50 estados) con coalescencia en `sliderReleased`, botones compactos `↶` / `↷` y atajos `Ctrl+Z` / `Ctrl+Y`.
+  - Botones **`Guardar preset...`** y **`Cargar preset...`** (`.json`) con validación segura y aviso `QMessageBox.warning` ante archivos inválidos.
+  - Nueva sección colapsable **`▸ Color avanzado (Temp / Matiz / Intensidad / Selectivo)`** debajo de `Altas luces` (colapsada por defecto) con los 6 deslizadores (`-100` a `+100`) y botón **`Restablecer color`** (resetea solo los 6 controles sin tocar Wavelets ni Niveles).
+  - Desmarcado automático del preset activo al mover cualquier deslizador, resumen compacto en la línea de estado (`Temp`, `Matiz`, `Vib`, `Rojo`, `Amar`, `Azul`) solo cuando algún control es distinto de `0`, y cero recortes en `960×640`, `1280×800` y `1920×1080`.
+- **CI/CD automatizado en GitHub Actions (`.github/workflows/ci-release.yml`):**
+  - Workflow en `windows-latest`: ejecuta `pytest -W error -v` (offscreen) en cada `push`/`pull_request` a `main`, y en tags `v*.*.*` compila `ASTRA-<version>-win64.exe` con PyInstaller, ejecuta `--self-check`, genera `SHA256SUMS.txt` y publica/actualiza automáticamente el Release en GitHub.
+- **Pruebas unitarias y UI (`tests/test_develop.py`, `tests/test_ui_smoke.py`):**
+  - Cobertura de neutralidad bit a bit en `0.0`, dirección y cielo negro en `temperature`/`tint`, comportamiento inverso de `vibrance`, aislamiento de banda `sat_blue_cyan` + `.provenance.json`, `compute_rgb_histogram`, round-trip/clamping/errores de presets `.json`, histograma en vivo, `Undo`/`Redo` con coalescencia y cero recortes UI en `960×640`, `1280×800` y `1920×1080`.
+
+### Cambiado
+- Versión promovida oficialmente a **`0.2.1`** en `pyproject.toml`, `astra_core/__init__.py`, `astra_ui/__init__.py` y empaquetado Windows (`packaging/astra.spec` → `ASTRA-0.2.1-win64.exe`).
+- `README.md` actualizado con sección **`Instalación rápida (Windows)`** (descarga directa, guía de Windows SmartScreen, verificación `SHA256SUMS.txt`, primer uso en 3 pasos y reporte de incidencias con `.provenance.json`).
+
+### Resultados medidos (`v0.2.1`)
+- **Suite automatizada (`pytest -W error`, `QT_QPA_PLATFORM=offscreen`):** `69 passed`, cero advertencias.
+
 ## [0.2.0] - 2026-11-29 (Superresolución Drizzle, Mapas de Confianza y Revelado Científico Avanzado)
 
 ### Añadido

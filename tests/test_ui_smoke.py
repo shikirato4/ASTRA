@@ -578,3 +578,188 @@ def test_ui_magenta_tiff_auto_neutralize_presets_ser_redirect_and_toolbar_bounds
         assert px_mid.red() == px_mid.green() == px_mid.blue()
     finally:
         window.close()
+
+
+def test_ui_advanced_color_section_collapse_reset_and_no_clipping(qapp, tmp_path: Path) -> None:
+    """Verifica sección desplegable Color avanzado: colapsada al inicio, desmarca preset, reset parcial y cero recortes."""
+    from astra_core.io.export import export_tiff
+    from astra_ui.main_window import AstraMainWindow
+
+    img = np.zeros((64, 64, 3), dtype=np.uint16)
+    img[16:48, 16:48] = [30000, 31000, 33000]
+    tiff_path = export_tiff(img, tmp_path / "color_adv_ui.tiff", bit_depth=16, input_bit_depth=16)
+
+    window = AstraMainWindow()
+    try:
+        window.show()
+        qapp.processEvents()
+        assert window.load_stacked_image_file(tiff_path) is True
+        v = window.viewer
+
+        # 1) Arranca colapsada por defecto
+        assert v.advanced_color_toggle_btn.isChecked() is False
+        assert v.advanced_color_panel.isVisible() is False
+
+        # 2) Despliegue correcto
+        v.advanced_color_toggle_btn.setChecked(True)
+        qapp.processEvents()
+        assert v.advanced_color_panel.isVisible() is True
+        assert v.advanced_color_toggle_btn.text().startswith("▾")
+
+        # 3) Activar preset Equilibrado y mover Temperatura desmarca el preset activo
+        v.apply_develop_preset("balanced")
+        v._thread_pool.waitForDone(3000)
+        qapp.processEvents()
+        assert v.preset_balanced_btn.isChecked() is True
+        saved_detail = v.detail_slider.value()
+        assert saved_detail > 0
+
+        v.temperature_slider.setValue(25)
+        v.vibrance_slider.setValue(30)
+        v.sat_blue_cyan_slider.setValue(40)
+        v._dispatch_preview_develop()
+        v._thread_pool.waitForDone(3000)
+        qapp.processEvents()
+        assert all(not b.isChecked() for b in v._preset_buttons.values())
+        assert v.temperature_val_label.text() == "+25"
+        assert "Temp=+25" in v.develop_status_label.text()
+        assert "Vib=+30" in v.develop_status_label.text()
+        assert "Azul=+40" in v.develop_status_label.text()
+
+        # 4) Restablecer color devuelve solo los 6 deslizadores a 0 sin tocar Wavelets
+        v.reset_advanced_color()
+        v._thread_pool.waitForDone(3000)
+        qapp.processEvents()
+        assert v.temperature_slider.value() == 0
+        assert v.tint_slider.value() == 0
+        assert v.vibrance_slider.value() == 0
+        assert v.sat_red_ochre_slider.value() == 0
+        assert v.sat_yellow_slider.value() == 0
+        assert v.sat_blue_cyan_slider.value() == 0
+        assert v.detail_slider.value() == saved_detail
+
+        # 5) Cero recortes horizontales en 960x640, 1280x800 y 1920x1080 (colapsada y desplegada)
+        window.show()
+        for expanded in (False, True):
+            v.advanced_color_toggle_btn.setChecked(expanded)
+            for w_px, h_px in ((960, 640), (1280, 800), (1920, 1080)):
+                window.resize(w_px, h_px)
+                qapp.processEvents()
+                vp = v.bottom_scroll.viewport().rect()
+                toggle_br = v.advanced_color_toggle_btn.mapTo(
+                    v.bottom_scroll.viewport(),
+                    v.advanced_color_toggle_btn.rect().bottomRight(),
+                )
+                assert toggle_br.x() <= vp.right() + 2, (
+                    f"Toggle Color avanzado recortado en {w_px}x{h_px} (expanded={expanded})"
+                )
+                if expanded:
+                    reset_br = v.reset_color_btn.mapTo(
+                        v.bottom_scroll.viewport(),
+                        v.reset_color_btn.rect().bottomRight(),
+                    )
+                    assert reset_br.x() <= vp.right() + 2, (
+                        f"Restablecer color recortado en {w_px}x{h_px}"
+                    )
+    finally:
+        window.close()
+
+
+def test_ui_histogram_undo_redo_and_user_presets_no_clipping(qapp, tmp_path: Path) -> None:
+    """Verifica histograma RGB en vivo, Undo/Redo, guardar/cargar presets .json y cero recortes UI."""
+    from astra_core.io.export import export_tiff
+    from astra_ui.main_window import AstraMainWindow
+
+    img = np.zeros((64, 64, 3), dtype=np.uint16)
+    img[12:52, 12:52] = [28000, 30000, 33000]
+    img[24:32, 24:32] = [65535, 65535, 65535]
+    tiff_path = export_tiff(img, tmp_path / "hist_undo_preset.tiff", bit_depth=16, input_bit_depth=16)
+
+    window = AstraMainWindow()
+    try:
+        window.show()
+        qapp.processEvents()
+        assert window.load_stacked_image_file(tiff_path) is True
+        v = window.viewer
+
+        # 1) Histograma cargado y actualizado al revelar
+        assert v.histogram_widget.histogram_data is not None
+        assert v.histogram_widget.histogram_data["total_pixels"] == 64 * 64
+        assert v.histogram_widget.histogram_data["clipped_high_pct"] > 0.1
+
+        # 2) Historial Undo / Redo: Equilibrado -> Luna Mineral -> Undo -> Redo
+        assert v.can_undo() is False
+        assert v.can_redo() is False
+
+        v.apply_develop_preset("balanced")
+        v._thread_pool.waitForDone(3000)
+        qapp.processEvents()
+        assert v.can_undo() is True
+        assert v.preset_balanced_btn.isChecked() is True
+        balanced_detail = v.detail_slider.value()
+        balanced_mineral = v.mineral_slider.value()
+
+        v.apply_develop_preset("mineral_moon")
+        v._thread_pool.waitForDone(3000)
+        qapp.processEvents()
+        assert v.preset_mineral_btn.isChecked() is True
+        assert v.mineral_slider.value() == 350
+
+        assert v.undo_develop() is True
+        v._thread_pool.waitForDone(3000)
+        qapp.processEvents()
+        assert v.preset_balanced_btn.isChecked() is True
+        assert v.detail_slider.value() == balanced_detail
+        assert v.mineral_slider.value() == balanced_mineral
+        assert v.can_redo() is True
+
+        assert v.redo_develop() is True
+        v._thread_pool.waitForDone(3000)
+        qapp.processEvents()
+        assert v.preset_mineral_btn.isChecked() is True
+        assert v.mineral_slider.value() == 350
+
+        # Coalescencia de slider: registrar solo al soltar (sliderReleased)
+        v.temperature_slider.setValue(10)
+        v.temperature_slider.setValue(22)
+        v.temperature_slider.sliderReleased.emit()
+        assert v.undo_develop() is True
+        assert v.temperature_slider.value() == 0
+        assert v.redo_develop() is True
+        assert v.temperature_slider.value() == 22
+
+        # 3) Guardar y cargar preset .json sin diálogo bloqueante
+        v.sat_blue_cyan_slider.setValue(35)
+        v.white_point_slider.setValue(80)
+        preset_file = v.save_develop_preset_to_path(tmp_path / "lunar_custom.json", name="Lunar Custom")
+        assert preset_file.exists()
+
+        v.apply_develop_preset("raw")
+        assert v.temperature_slider.value() == 0
+        assert v.sat_blue_cyan_slider.value() == 0
+        assert v.white_point_slider.value() == 100
+
+        loaded = v.load_develop_preset_from_path(preset_file)
+        v._thread_pool.waitForDone(3000)
+        qapp.processEvents()
+        assert loaded.temperature == pytest.approx(22.0)
+        assert loaded.sat_blue_cyan == pytest.approx(35.0)
+        assert v.temperature_slider.value() == 22
+        assert v.sat_blue_cyan_slider.value() == 35
+        assert v.white_point_slider.value() == 80
+
+        bad_file = tmp_path / "bad_preset.json"
+        bad_file.write_text('{"schema": "invalid"}', encoding="utf-8")
+        with pytest.raises(ValueError, match="Esquema"):
+            v.load_develop_preset_from_path(bad_file)
+
+        # 4) Cero recortes horizontales en 960x640, 1280x800 y 1920x1080
+        for w_px, h_px in ((960, 640), (1280, 800), (1920, 1080)):
+            window.resize(w_px, h_px)
+            qapp.processEvents()
+            vp = v.bottom_scroll.viewport().rect()
+            for widget in (v.undo_btn, v.redo_btn, v.save_preset_btn, v.load_preset_btn, v.histogram_widget):
+                br = widget.mapTo(v.bottom_scroll.viewport(), widget.rect().bottomRight())
+                assert br.x() <= vp.right() + 2, f"{widget} recortado en {w_px}x{h_px}"
+    finally:
+        window.close()

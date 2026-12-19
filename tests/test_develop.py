@@ -12,7 +12,11 @@ from astra_core.io.export import export_fits, export_png, export_tiff
 from astra_core.io.load import load_stacked_image
 from astra_core.planetary.align import apply_shift
 from astra_core.planetary.develop import (
+    DEVELOP_PRESET_SCHEMA,
     DevelopParams,
+    compute_rgb_histogram,
+    develop_params_from_preset_dict,
+    develop_params_to_preset_dict,
     develop_planetary_image,
     suggest_develop_params,
 )
@@ -686,3 +690,241 @@ def test_white_point_compressed_moon_mineral_mask_and_provenance(tmp_path: Path)
     prov.add_operation("planetary_develop", "0.2.0", parameters=prov_dict)
     saved_prov = prov.save_json(tmp_path / "compressed_moon.provenance.json")
     assert f'"white_point": {sug_params.white_point}' in saved_prov.read_text(encoding="utf-8")
+
+
+def test_advanced_color_zero_params_exact_neutrality() -> None:
+    """Con todos los nuevos parámetros de color en 0.0, la salida es bit a bit idéntica."""
+    img = _make_textured_lunar_rgb(96)
+    base = develop_planetary_image(
+        img,
+        detail_strength=0.75,
+        mineral_saturation=2.0,
+        black_point=0.02,
+        white_point=0.95,
+        gamma=1.10,
+        highlight_protection=0.25,
+        max_value=65535.0,
+    )
+    with_zeros = develop_planetary_image(
+        img,
+        detail_strength=0.75,
+        mineral_saturation=2.0,
+        black_point=0.02,
+        white_point=0.95,
+        gamma=1.10,
+        highlight_protection=0.25,
+        temperature=0.0,
+        tint=0.0,
+        vibrance=0.0,
+        sat_red_ochre=0.0,
+        sat_yellow=0.0,
+        sat_blue_cyan=0.0,
+        max_value=65535.0,
+    )
+    assert np.array_equal(base.image, with_zeros.image)
+    assert with_zeros.parameters["selective_color_applied"] is False
+
+
+def test_temperature_and_tint_preserve_black_sky_and_direction() -> None:
+    """Temperatura (+50/-50) y Matiz (+50/-50) desplazan R/B y G en dirección correcta dejando el cielo en 0."""
+    size = 96
+    yy, xx = np.mgrid[0:size, 0:size]
+    disk = ((yy - 48.0) ** 2 + (xx - 48.0) ** 2) <= 24.0**2
+    img = np.zeros((size, size, 3), dtype=np.float64)
+    img[disk, :] = 32000.0
+    sky_roi = (slice(2, 16), slice(2, 16))
+
+    warm = develop_planetary_image(img, temperature=50.0, max_value=65535.0)
+    cool = develop_planetary_image(img, temperature=-50.0, max_value=65535.0)
+    assert float(np.max(warm.image[sky_roi])) == 0.0
+    assert float(np.max(cool.image[sky_roi])) == 0.0
+    warm_rb = float(np.mean(warm.image[disk, 0]) / np.mean(warm.image[disk, 2]))
+    cool_rb = float(np.mean(cool.image[disk, 0]) / np.mean(cool.image[disk, 2]))
+    assert warm_rb > 1.20
+    assert cool_rb < 0.85
+
+    magenta = develop_planetary_image(img, tint=50.0, max_value=65535.0)
+    green = develop_planetary_image(img, tint=-50.0, max_value=65535.0)
+    assert float(np.max(magenta.image[sky_roi])) == 0.0
+    assert float(np.max(green.image[sky_roi])) == 0.0
+    # tint=+50 baja G respecto a R/B (magenta); tint=-50 sube G respecto a R/B (verde)
+    assert float(np.mean(magenta.image[disk, 1])) < float(np.mean(magenta.image[disk, 0]))
+    assert float(np.mean(green.image[disk, 1])) > float(np.mean(green.image[disk, 0]))
+
+
+def test_vibrance_boosts_subtle_colors_more_than_saturated_without_coloring_sky() -> None:
+    """Vibrance realza más un parche poco saturado que uno ya muy saturado, con cielo negro protegido."""
+    size = 96
+    img = np.zeros((size, size, 3), dtype=np.float64)
+    # Cielo con leve ruido de color cerca de negro
+    rng = np.random.default_rng(20261210)
+    img[:, :, 0] = np.clip(rng.normal(25.0, 8.0, (size, size)), 0.0, 65535.0)
+    img[:, :, 1] = np.clip(rng.normal(20.0, 8.0, (size, size)), 0.0, 65535.0)
+    img[:, :, 2] = np.clip(rng.normal(30.0, 8.0, (size, size)), 0.0, 65535.0)
+
+    # Parche 1: azul sutil (baja saturación ~0.10)
+    subtle_roi = (slice(24, 48), slice(20, 44))
+    img[subtle_roi] = [28000.0, 29000.0, 31500.0]
+
+    # Parche 2: azul ya muy saturado (~0.80)
+    vivid_roi = (slice(24, 48), slice(52, 76))
+    img[vivid_roi] = [8000.0, 12000.0, 40000.0]
+
+    sky_roi = (slice(2, 16), slice(2, 16))
+    res = develop_planetary_image(img, vibrance=70.0, max_value=65535.0)
+
+    def _sat_mean(arr: np.ndarray, roi: tuple[slice, slice]) -> float:
+        p = arr[roi]
+        cmax = np.max(p, axis=2)
+        cmin = np.min(p, axis=2)
+        return float(np.mean((cmax - cmin) / np.maximum(cmax, 1e-6)))
+
+    sat_subtle_before = _sat_mean(img, subtle_roi)
+    sat_subtle_after = _sat_mean(res.image, subtle_roi)
+    sat_vivid_before = _sat_mean(img, vivid_roi)
+    sat_vivid_after = _sat_mean(res.image, vivid_roi)
+
+    gain_subtle = sat_subtle_after / sat_subtle_before
+    gain_vivid = sat_vivid_after / sat_vivid_before
+    assert gain_subtle > 1.35
+    assert gain_subtle > gain_vivid * 1.25
+
+    # Cielo negro sin amplificación de ruido cromático
+    sky_diff_before = float(np.mean(np.abs(img[sky_roi][:, :, 2] - img[sky_roi][:, :, 1])))
+    sky_diff_after = float(np.mean(np.abs(res.image[sky_roi][:, :, 2] - res.image[sky_roi][:, :, 1])))
+    assert sky_diff_after <= sky_diff_before + 1.0
+
+
+def test_selective_saturation_band_isolation_and_provenance(tmp_path: Path) -> None:
+    """Subir sat_blue_cyan refuerza un mar azulado sin alterar un parche rojo/ocre ni teñir el cielo."""
+    size = 96
+    img = np.zeros((size, size, 3), dtype=np.float64)
+    # Cielo negro
+    sky_roi = (slice(2, 16), slice(2, 16))
+    # Mar lunar azulado (~210°)
+    blue_roi = (slice(28, 52), slice(18, 42))
+    img[blue_roi] = [26000.0, 30000.0, 35000.0]
+    # Parche rojo/ocre (~15°)
+    ochre_roi = (slice(28, 52), slice(54, 78))
+    img[ochre_roi] = [36000.0, 29000.0, 24000.0]
+
+    res = develop_planetary_image(img, sat_blue_cyan=80.0, max_value=65535.0)
+
+    # Mar azulado aumenta claramente su contraste (B - R)
+    blue_br_before = float(np.mean(img[blue_roi][:, :, 2] - img[blue_roi][:, :, 0]))
+    blue_br_after = float(np.mean(res.image[blue_roi][:, :, 2] - res.image[blue_roi][:, :, 0]))
+    assert blue_br_after > blue_br_before * 1.8
+
+    # Parche rojo/ocre permanece prácticamente inalterado (< 1% de variación)
+    ochre_diff = float(np.max(np.abs(res.image[ochre_roi] - img[ochre_roi])))
+    assert ochre_diff < 5.0
+
+    # Cielo negro intacto en 0.0
+    assert float(np.max(res.image[sky_roi])) == 0.0
+
+    # Trazabilidad completa en .provenance.json
+    prov_dict = res.to_provenance_dict()
+    assert prov_dict["sat_blue_cyan"] == pytest.approx(80.0)
+    assert prov_dict["selective_color_applied"] is True
+    src_tiff = export_tiff(
+        img.astype(np.uint16),
+        tmp_path / "selective_src.tiff",
+        bit_depth=16,
+        input_bit_depth=16,
+    )
+    prov = ProvenanceRecord.from_input_file(src_tiff)
+    prov.add_operation("planetary_develop", "0.2.1", parameters=prov_dict)
+    saved = prov.save_json(tmp_path / "selective_src.provenance.json")
+    raw_json = saved.read_text(encoding="utf-8")
+    assert '"sat_blue_cyan": 80.0' in raw_json
+    assert '"selective_color_applied": true' in raw_json
+
+
+def test_compute_rgb_histogram_bins_counts_and_highlight_clipping() -> None:
+    """Verifica bins, suma exacta de píxeles, detección de clipping en altas luces y monocromo."""
+    img = np.zeros((100, 100, 3), dtype=np.uint16)
+    # 20% de píxeles en tono medio (50%), 5% quemados en 65535 (100%)
+    img[0:20, :, :] = 32768
+    img[20:25, :, 0] = 65535
+    img[20:25, :, 1] = 30000
+    img[20:25, :, 2] = 25000
+
+    hist = compute_rgb_histogram(img, bins=256, max_value=65535.0)
+    assert hist["is_rgb"] is True
+    assert hist["total_pixels"] == 10000
+    for key in ("r", "g", "b", "l"):
+        assert len(hist[key]) == 256
+        assert int(np.sum(hist[key])) == 10000
+    assert hist["clipped_high_pct"] == pytest.approx(5.0, abs=0.05)
+    assert hist["clipped_low_pct"] == pytest.approx(75.0, abs=0.05)
+
+    # Monocromo 2D
+    mono = img[:, :, 1]
+    hist_m = compute_rgb_histogram(mono, bins=128, max_value=65535.0)
+    assert hist_m["is_rgb"] is False
+    assert len(hist_m["l"]) == 128
+    assert np.array_equal(hist_m["r"], hist_m["l"])
+    assert int(np.sum(hist_m["l"])) == 10000
+    assert hist_m["clipped_high_pct"] == pytest.approx(0.0)
+
+
+def test_develop_preset_json_roundtrip_clamping_and_validation() -> None:
+    """Verifica serialización, round-trip, defaults, clamping y rechazo de presets inválidos."""
+    original = DevelopParams(
+        rgb_align=True,
+        max_rgb_shift=10,
+        auto_neutralize_color=True,
+        detail_strength=1.15,
+        fine_scale=1.1,
+        medium_scale=0.55,
+        denoise_strength=0.35,
+        mineral_saturation=3.25,
+        black_point=0.03,
+        white_point=0.72,
+        gamma=1.18,
+        highlight_protection=0.40,
+        color_gains=(0.95, 1.12, 0.98),
+        temperature=18.0,
+        tint=-9.0,
+        vibrance=35.0,
+        sat_red_ochre=22.0,
+        sat_yellow=-10.0,
+        sat_blue_cyan=45.0,
+    )
+    payload = develop_params_to_preset_dict(original, name="Luna Mineral Pro")
+    assert payload["schema"] == DEVELOP_PRESET_SCHEMA
+    assert payload["name"] == "Luna Mineral Pro"
+    assert "astra_version" in payload
+
+    restored = develop_params_from_preset_dict(payload)
+    assert restored == original
+
+    # Campos desconocidos ignorados, campos ausentes usan defaults, y fuera de rango se acotan
+    noisy_payload = {
+        "schema": DEVELOP_PRESET_SCHEMA,
+        "parameters": {
+            "detail_strength": 9.9,
+            "temperature": -500.0,
+            "sat_blue_cyan": 250.0,
+            "black_point": -0.5,
+            "white_point": 0.01,
+            "unknown_future_field": "ignored",
+        },
+    }
+    clamped = develop_params_from_preset_dict(noisy_payload)
+    assert clamped.detail_strength == pytest.approx(2.0)
+    assert clamped.temperature == pytest.approx(-100.0)
+    assert clamped.sat_blue_cyan == pytest.approx(100.0)
+    assert clamped.black_point == pytest.approx(0.0)
+    assert clamped.white_point == pytest.approx(0.10)
+    assert clamped.gamma == pytest.approx(1.0)  # default
+
+    # Esquema o tipos inválidos -> ValueError descriptivo
+    with pytest.raises(ValueError, match="Esquema"):
+        develop_params_from_preset_dict({"schema": "otro", "parameters": {}})
+    with pytest.raises(ValueError, match="parameters"):
+        develop_params_from_preset_dict({"schema": DEVELOP_PRESET_SCHEMA, "parameters": "bad"})
+    with pytest.raises(ValueError, match="booleano"):
+        develop_params_from_preset_dict(
+            {"schema": DEVELOP_PRESET_SCHEMA, "parameters": {"rgb_align": "yes"}}
+        )

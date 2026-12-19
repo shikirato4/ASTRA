@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import copy
+import json
 import math
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRunnable, Qt, QThreadPool, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QImage, QPainter, QPen, QPixmap
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QRunnable, Qt, QThreadPool, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -33,7 +34,11 @@ from astra_core import __version__ as ASTRA_VERSION
 from astra_core.io.export import export_fits, export_png, export_tiff
 from astra_core.io.load import LoadedStackedImage
 from astra_core.planetary.develop import (
+    DevelopParams,
     DevelopResult,
+    compute_rgb_histogram,
+    develop_params_from_preset_dict,
+    develop_params_to_preset_dict,
     develop_planetary_image,
     suggest_develop_params,
 )
@@ -133,7 +138,7 @@ def array_to_display_pixmap(
 
 
 class _PreviewWorkerSignals(QObject):
-    finished = Signal(int, object, object, object, object, object)
+    finished = Signal(int, object, object, object, object, object, object)
     failed = Signal(int, str)
 
 
@@ -199,6 +204,12 @@ class _PreviewDevelopTask(QRunnable):
                 or self._params.get("white_point", 1.0) < 1.0
                 or abs(self._params.get("gamma", 1.0) - 1.0) > 1e-6
                 or self._params["highlight_protection"] > 0.0
+                or abs(float(self._params.get("temperature", 0.0))) > 1e-6
+                or abs(float(self._params.get("tint", 0.0))) > 1e-6
+                or abs(float(self._params.get("vibrance", 0.0))) > 1e-6
+                or abs(float(self._params.get("sat_red_ochre", 0.0))) > 1e-6
+                or abs(float(self._params.get("sat_yellow", 0.0))) > 1e-6
+                or abs(float(self._params.get("sat_blue_cyan", 0.0))) > 1e-6
                 or any(
                     abs(float(g) - 1.0) > 1e-6
                     for g in self._params.get("color_gains", (1.0, 1.0, 1.0))
@@ -217,6 +228,12 @@ class _PreviewDevelopTask(QRunnable):
                     gamma=self._params.get("gamma", 1.0),
                     highlight_protection=self._params["highlight_protection"],
                     color_gains=tuple(self._params.get("color_gains", (1.0, 1.0, 1.0))),
+                    temperature=float(self._params.get("temperature", 0.0)),
+                    tint=float(self._params.get("tint", 0.0)),
+                    vibrance=float(self._params.get("vibrance", 0.0)),
+                    sat_red_ochre=float(self._params.get("sat_red_ochre", 0.0)),
+                    sat_yellow=float(self._params.get("sat_yellow", 0.0)),
+                    sat_blue_cyan=float(self._params.get("sat_blue_cyan", 0.0)),
                     max_value=self._max_value,
                     output_dtype=np.float32,
                 )
@@ -227,6 +244,17 @@ class _PreviewDevelopTask(QRunnable):
 
             if self._request_id != self._latest_id_getter():
                 return
+
+            hist_input = (
+                display_arr[:, :, ::-1]
+                if (self._is_bgr and display_arr.ndim == 3 and display_arr.shape[2] == 3)
+                else display_arr
+            )
+            hist_data = compute_rgb_histogram(
+                hist_input,
+                bins=256,
+                max_value=self._max_value,
+            )
 
             qimg = array_to_display_qimage(
                 display_arr,
@@ -240,6 +268,7 @@ class _PreviewDevelopTask(QRunnable):
                 rgb_shifts,
                 self._params,
                 applied_meta,
+                hist_data,
             )
         except Exception as exc:  # pragma: no cover
             self.signals.failed.emit(self._request_id, str(exc))
@@ -707,6 +736,148 @@ class _SwipeImagePane(QFrame):
         self.canvas.set_pixmaps(before_pm, after_pm, zoom=zoom, fit_to_view=fit_to_view)
 
 
+class _RgbHistogramWidget(QWidget):
+    """Widget compacto de histograma RGB en vivo dibujado con ``QPainter`` (escala ``log1p``)."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedHeight(74)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self._hist: dict[str, Any] | None = None
+        self._black_point: float = 0.0
+        self._white_point: float = 1.0
+
+    @property
+    def histogram_data(self) -> dict[str, Any] | None:
+        return self._hist
+
+    def set_histogram(
+        self,
+        hist_data: dict[str, Any] | None,
+        *,
+        black_point: float = 0.0,
+        white_point: float = 1.0,
+    ) -> None:
+        self._hist = hist_data
+        self._black_point = float(np.clip(black_point, 0.0, 1.0))
+        self._white_point = float(np.clip(white_point, 0.0, 1.0))
+        self.update()
+
+    def set_level_markers(self, *, black_point: float, white_point: float) -> None:
+        self._black_point = float(np.clip(black_point, 0.0, 1.0))
+        self._white_point = float(np.clip(white_point, 0.0, 1.0))
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        rect = self.rect().adjusted(1, 1, -1, -1)
+        if rect.width() < 12 or rect.height() < 12:
+            painter.end()
+            return
+
+        # Fondo oscuro estilo ASTRA con borde sutil
+        painter.setPen(QPen(QColor("#2c3444"), 1))
+        painter.setBrush(QColor("#111621"))
+        painter.drawRoundedRect(rect, 4, 4)
+
+        inner = rect.adjusted(4, 4, -4, -4)
+        w = float(inner.width())
+        h = float(inner.height())
+
+        # Líneas guía verticales en 25%, 50%, 75%
+        painter.setPen(QPen(QColor(255, 255, 255, 18), 1, Qt.PenStyle.DotLine))
+        for frac in (0.25, 0.5, 0.75):
+            gx = inner.left() + frac * w
+            painter.drawLine(QPointF(gx, inner.top()), QPointF(gx, inner.bottom()))
+
+        if self._hist is None:
+            painter.setPen(QColor("#6c7890"))
+            painter.drawText(inner, Qt.AlignmentFlag.AlignCenter, "Histograma RGB")
+            painter.end()
+            return
+
+        is_rgb = bool(self._hist.get("is_rgb", True))
+        channels = (
+            [
+                ("r", QColor(235, 87, 87, 190), QColor(235, 87, 87, 52)),
+                ("g", QColor(82, 210, 130, 190), QColor(82, 210, 130, 52)),
+                ("b", QColor(90, 165, 250, 195), QColor(90, 165, 250, 52)),
+            ]
+            if is_rgb
+            else [
+                ("l", QColor(210, 218, 232, 210), QColor(180, 192, 212, 70)),
+            ]
+        )
+
+        # Escala log1p compartida entre canales para que el cielo negro (bin 0) no aplaste la señal
+        log_curves: list[tuple[np.ndarray, QColor, QColor]] = []
+        global_max = 0.0
+        for key, stroke_col, fill_col in channels:
+            arr = self._hist.get(key)
+            if arr is None or len(arr) < 2:
+                continue
+            logged = np.log1p(np.asarray(arr, dtype=np.float64))
+            peak = float(np.max(logged)) if logged.size else 0.0
+            if peak > global_max:
+                global_max = peak
+            log_curves.append((logged, stroke_col, fill_col))
+
+        if global_max > 0.0:
+            for logged, stroke_col, fill_col in log_curves:
+                n = len(logged)
+                norm_y = logged / global_max
+                path = QPainterPath()
+                fill_path = QPainterPath()
+                fill_path.moveTo(inner.left(), inner.bottom())
+                for i in range(n):
+                    x = inner.left() + (i / (n - 1)) * w
+                    y = inner.bottom() - float(norm_y[i]) * (h - 2.0)
+                    if i == 0:
+                        path.moveTo(x, y)
+                    else:
+                        path.lineTo(x, y)
+                    fill_path.lineTo(x, y)
+                fill_path.lineTo(inner.right(), inner.bottom())
+                fill_path.closeSubpath()
+
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(fill_col)
+                painter.drawPath(fill_path)
+                painter.setPen(QPen(stroke_col, 1.25))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawPath(path)
+
+        # Marcas verticales sutiles de Punto negro y Punto blanco
+        if self._black_point > 0.0:
+            bx = inner.left() + self._black_point * w
+            painter.setPen(QPen(QColor(220, 228, 240, 150), 1, Qt.PenStyle.DashLine))
+            painter.drawLine(QPointF(bx, inner.top()), QPointF(bx, inner.bottom()))
+        if self._white_point < 1.0:
+            wx = inner.left() + self._white_point * w
+            painter.setPen(QPen(QColor(250, 204, 21, 185), 1, Qt.PenStyle.DashLine))
+            painter.drawLine(QPointF(wx, inner.top()), QPointF(wx, inner.bottom()))
+
+        # Indicador visual de recorte en altas luces (> 0.1%)
+        clip_hi = float(self._hist.get("clipped_high_pct", 0.0))
+        if clip_hi > 0.1:
+            badge_text = f"Clip {clip_hi:.1f}%"
+            fm = painter.fontMetrics()
+            bw = fm.horizontalAdvance(badge_text) + 10
+            bh = fm.height() + 2
+            badge_rect = QRect(int(inner.right() - bw - 2), int(inner.top() + 1), bw, bh)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(217, 70, 58, 210))
+            painter.drawRoundedRect(badge_rect, 3, 3)
+            painter.setPen(QColor("#ffffff"))
+            painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, badge_text)
+
+        painter.end()
+
+
 class ComparisonViewer(QWidget):
     """Visor responsivo Antes / Después con vista previa 1400 px en hilo secundario y exportación completa."""
 
@@ -740,6 +911,21 @@ class ComparisonViewer(QWidget):
         self._fit_to_view = True
         self._latest_request_id = 0
         self._thread_pool = QThreadPool.globalInstance()
+
+        # Historial determinista Undo / Redo de DevelopParams (máx. 50 estados)
+        self._history_max = 50
+        self._undo_stack: list[tuple[DevelopParams, str | None]] = []
+        self._redo_stack: list[tuple[DevelopParams, str | None]] = []
+        self._active_preset_key: str | None = None
+        self._restoring_history = False
+
+        # Atajos de teclado estándar para Deshacer / Rehacer
+        self._undo_shortcut = QShortcut(QKeySequence.StandardKey.Undo, self)
+        self._undo_shortcut.activated.connect(self.undo_develop)
+        self._redo_shortcut = QShortcut(QKeySequence.StandardKey.Redo, self)
+        self._redo_shortcut.activated.connect(self.redo_develop)
+        self._redo_ctrl_y_shortcut = QShortcut(QKeySequence("Ctrl+Y"), self)
+        self._redo_ctrl_y_shortcut.activated.connect(self.redo_develop)
 
         # Debounce ágil de 50 ms para deslizadores (el cálculo corre fuera del hilo UI)
         self._develop_timer = QTimer(self)
@@ -903,6 +1089,43 @@ class ComparisonViewer(QWidget):
         top_row.addWidget(self.export_btn, 1)
         layout.addLayout(top_row)
 
+        # Fila compacta de Historial (Undo/Redo) y Presets de usuario (.json)
+        tools_row = QHBoxLayout()
+        tools_row.setSpacing(4)
+
+        self.undo_btn = QPushButton("↶")
+        self.undo_btn.setToolTip("Deshacer último cambio de revelado (Ctrl+Z)")
+        self.undo_btn.setFixedWidth(32)
+        self.undo_btn.setStyleSheet("QPushButton { padding: 3px 4px; }")
+        self.undo_btn.setEnabled(False)
+        self.undo_btn.clicked.connect(self.undo_develop)
+        tools_row.addWidget(self.undo_btn)
+
+        self.redo_btn = QPushButton("↷")
+        self.redo_btn.setToolTip("Rehacer cambio de revelado (Ctrl+Y)")
+        self.redo_btn.setFixedWidth(32)
+        self.redo_btn.setStyleSheet("QPushButton { padding: 3px 4px; }")
+        self.redo_btn.setEnabled(False)
+        self.redo_btn.clicked.connect(self.redo_develop)
+        tools_row.addWidget(self.redo_btn)
+
+        self.save_preset_btn = QPushButton("Guardar preset...")
+        self.save_preset_btn.setToolTip("Guardar configuración actual de revelado en un archivo .json")
+        self.save_preset_btn.setMinimumWidth(0)
+        self.save_preset_btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.save_preset_btn.setEnabled(False)
+        self.save_preset_btn.clicked.connect(self._on_save_preset_clicked)
+        tools_row.addWidget(self.save_preset_btn, 1)
+
+        self.load_preset_btn = QPushButton("Cargar preset...")
+        self.load_preset_btn.setToolTip("Cargar configuración de revelado desde un archivo .json")
+        self.load_preset_btn.setMinimumWidth(0)
+        self.load_preset_btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.load_preset_btn.setEnabled(False)
+        self.load_preset_btn.clicked.connect(self._on_load_preset_clicked)
+        tools_row.addWidget(self.load_preset_btn, 1)
+        layout.addLayout(tools_row)
+
         presets_grid = QGridLayout()
         presets_grid.setHorizontalSpacing(6)
         presets_grid.setVerticalSpacing(4)
@@ -953,6 +1176,10 @@ class ComparisonViewer(QWidget):
         presets_grid.addWidget(self.auto_develop_btn, 2, 0)
         presets_grid.addWidget(self.reset_develop_btn, 2, 1)
         layout.addLayout(presets_grid)
+
+        # Histograma RGB en vivo (log1p, marcas de P. negro / P. blanco y aviso de recorte)
+        self.histogram_widget = _RgbHistogramWidget()
+        layout.addWidget(self.histogram_widget)
 
         grid = QGridLayout()
         grid.setHorizontalSpacing(8)
@@ -1048,6 +1275,121 @@ class ComparisonViewer(QWidget):
 
         layout.addLayout(grid)
 
+        # Sección desplegable de Color avanzado (colapsada por defecto)
+        self.advanced_color_toggle_btn = QPushButton(
+            "▸ Color avanzado (Temp / Matiz / Intensidad / Selectivo)"
+        )
+        self.advanced_color_toggle_btn.setCheckable(True)
+        self.advanced_color_toggle_btn.setChecked(False)
+        self.advanced_color_toggle_btn.setMinimumWidth(0)
+        self.advanced_color_toggle_btn.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed
+        )
+        self.advanced_color_toggle_btn.setStyleSheet("text-align: left; padding: 4px 8px;")
+        self.advanced_color_toggle_btn.toggled.connect(self._on_advanced_color_toggled)
+        layout.addWidget(self.advanced_color_toggle_btn)
+
+        self.advanced_color_panel = QFrame()
+        self.advanced_color_panel.setObjectName("advancedColorPanel")
+        adv_layout = QVBoxLayout(self.advanced_color_panel)
+        adv_layout.setContentsMargins(6, 4, 6, 4)
+        adv_layout.setSpacing(4)
+
+        adv_grid = QGridLayout()
+        adv_grid.setHorizontalSpacing(8)
+        adv_grid.setVerticalSpacing(4)
+        adv_grid.setColumnStretch(1, 1)
+
+        def _make_color_slider(tooltip: str) -> tuple[QSlider, QLabel]:
+            sl = QSlider(Qt.Orientation.Horizontal)
+            sl.setRange(-100, 100)
+            sl.setSingleStep(1)
+            sl.setValue(0)
+            sl.setMinimumWidth(60)
+            sl.setToolTip(tooltip)
+            sl.valueChanged.connect(self._on_develop_slider_changed)
+            lbl = QLabel("0")
+            lbl.setObjectName("monoValue")
+            return sl, lbl
+
+        self.temperature_slider, self.temperature_val_label = _make_color_slider(
+            "Temperatura (Frío ↔ Cálido): ajuste multiplicativo en R y B preservando luminancia y cielo negro."
+        )
+        adv_grid.addWidget(QLabel("Temperatura:"), 0, 0)
+        adv_grid.addWidget(self.temperature_slider, 0, 1)
+        adv_grid.addWidget(self.temperature_val_label, 0, 2)
+
+        self.tint_slider, self.tint_val_label = _make_color_slider(
+            "Matiz (Verde ↔ Magenta): ajuste fino en G compensado en R/B preservando luminancia."
+        )
+        adv_grid.addWidget(QLabel("Matiz:"), 1, 0)
+        adv_grid.addWidget(self.tint_slider, 1, 1)
+        adv_grid.addWidget(self.tint_val_label, 1, 2)
+
+        self.vibrance_slider, self.vibrance_val_label = _make_color_slider(
+            "Intensidad (Vibrance): realza colores sutiles sin recortar canales ya saturados ni colorear el cielo."
+        )
+        adv_grid.addWidget(QLabel("Intensidad:"), 2, 0)
+        adv_grid.addWidget(self.vibrance_slider, 2, 1)
+        adv_grid.addWidget(self.vibrance_val_label, 2, 2)
+
+        sep = QFrame()
+        sep.setFrameShape(QFrame.Shape.HLine)
+        sep.setFrameShadow(QFrame.Shadow.Sunken)
+        adv_grid.addWidget(sep, 3, 0, 1, 3)
+
+        self.sat_red_ochre_slider, self.sat_red_ochre_val_label = _make_color_slider(
+            "Saturación selectiva en Rojos / Ocres / Naranjas (sin alterar matiz, con protección de cielo)."
+        )
+        adv_grid.addWidget(QLabel("Rojos / Ocres:"), 4, 0)
+        adv_grid.addWidget(self.sat_red_ochre_slider, 4, 1)
+        adv_grid.addWidget(self.sat_red_ochre_val_label, 4, 2)
+
+        self.sat_yellow_slider, self.sat_yellow_val_label = _make_color_slider(
+            "Saturación selectiva en Amarillos / Dorados (sin alterar matiz, con protección de cielo)."
+        )
+        adv_grid.addWidget(QLabel("Amarillos:"), 5, 0)
+        adv_grid.addWidget(self.sat_yellow_slider, 5, 1)
+        adv_grid.addWidget(self.sat_yellow_val_label, 5, 2)
+
+        self.sat_blue_cyan_slider, self.sat_blue_cyan_val_label = _make_color_slider(
+            "Saturación selectiva en Azules / Cianes (mares lunares ricos en titanio, con protección de cielo)."
+        )
+        adv_grid.addWidget(QLabel("Azules / Cianes:"), 6, 0)
+        adv_grid.addWidget(self.sat_blue_cyan_slider, 6, 1)
+        adv_grid.addWidget(self.sat_blue_cyan_val_label, 6, 2)
+
+        adv_layout.addLayout(adv_grid)
+
+        self.reset_color_btn = QPushButton("Restablecer color")
+        self.reset_color_btn.setToolTip(
+            "Devuelve a 0 los 6 controles de Color avanzado sin tocar Wavelets ni Niveles."
+        )
+        self.reset_color_btn.setMinimumWidth(0)
+        self.reset_color_btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.reset_color_btn.clicked.connect(self.reset_advanced_color)
+        adv_layout.addWidget(self.reset_color_btn)
+
+        self.advanced_color_panel.setVisible(False)
+        layout.addWidget(self.advanced_color_panel)
+
+        # Coalescencia inteligente de Undo/Redo: registrar snapshot al soltar cualquier deslizador
+        for sl in (
+            self.detail_slider,
+            self.mineral_slider,
+            self.black_point_slider,
+            self.white_point_slider,
+            self.gamma_slider,
+            self.highlight_slider,
+            self.temperature_slider,
+            self.tint_slider,
+            self.vibrance_slider,
+            self.sat_red_ochre_slider,
+            self.sat_yellow_slider,
+            self.sat_blue_cyan_slider,
+        ):
+            sl.sliderReleased.connect(self._commit_history_snapshot)
+
         self.develop_status_label = QLabel(
             "El revelado actúa sobre el apilado en memoria sin modificar el archivo original."
         )
@@ -1116,14 +1458,92 @@ class ComparisonViewer(QWidget):
         form.addRow("Avisos científicos:", self.warnings_value)
         return summary_frame
 
-    def _set_develop_enabled(self, enabled: bool) -> None:
-        for w in (
-            self.preset_raw_btn,
-            self.preset_balanced_btn,
-            self.preset_max_btn,
-            self.preset_mineral_btn,
-            self.auto_develop_btn,
-            self.reset_develop_btn,
+    def _on_advanced_color_toggled(self, checked: bool) -> None:
+        prefix = "▾" if checked else "▸"
+        self.advanced_color_toggle_btn.setText(
+            f"{prefix} Color avanzado (Temp / Matiz / Intensidad / Selectivo)"
+        )
+        self.advanced_color_panel.setVisible(checked)
+
+    def _advanced_color_sliders(self) -> tuple[QSlider, ...]:
+        return (
+            self.temperature_slider,
+            self.tint_slider,
+            self.vibrance_slider,
+            self.sat_red_ochre_slider,
+            self.sat_yellow_slider,
+            self.sat_blue_cyan_slider,
+        )
+
+    def reset_advanced_color(self) -> None:
+        """Restablece a 0 solo los 6 deslizadores de Color avanzado sin tocar Wavelets/Niveles."""
+        for sl in self._advanced_color_sliders():
+            sl.blockSignals(True)
+            sl.setValue(0)
+            sl.blockSignals(False)
+        self._last_auto_diagnostics = None
+        self._update_develop_labels()
+        self._commit_history_snapshot()
+        self._dispatch_preview_develop()
+
+    def _current_develop_params_obj(self) -> DevelopParams:
+        p = self.get_develop_params()
+        gains = tuple(float(g) for g in p["color_gains"])
+        return DevelopParams(
+            rgb_align=bool(p["rgb_align"]),
+            auto_neutralize_color=bool(p["auto_neutralize_color"]),
+            detail_strength=float(p["detail_strength"]),
+            mineral_saturation=float(p["mineral_saturation"]),
+            black_point=float(p["black_point"]),
+            white_point=float(p["white_point"]),
+            gamma=float(p["gamma"]),
+            highlight_protection=float(p["highlight_protection"]),
+            color_gains=(gains[0], gains[1], gains[2]),
+            temperature=float(p["temperature"]),
+            tint=float(p["tint"]),
+            vibrance=float(p["vibrance"]),
+            sat_red_ochre=float(p["sat_red_ochre"]),
+            sat_yellow=float(p["sat_yellow"]),
+            sat_blue_cyan=float(p["sat_blue_cyan"]),
+        )
+
+    def _update_history_buttons(self) -> None:
+        has_image = self._after_preview_base is not None
+        self.undo_btn.setEnabled(has_image and len(self._undo_stack) > 1)
+        self.redo_btn.setEnabled(has_image and len(self._redo_stack) > 0)
+
+    def can_undo(self) -> bool:
+        return self._after_preview_base is not None and len(self._undo_stack) > 1
+
+    def can_redo(self) -> bool:
+        return self._after_preview_base is not None and len(self._redo_stack) > 0
+
+    def _reset_history(self, preset_key: str | None = "raw") -> None:
+        self._undo_stack = [(self._current_develop_params_obj(), preset_key)]
+        self._redo_stack = []
+        self._update_history_buttons()
+
+    def _commit_history_snapshot(self) -> None:
+        if self._restoring_history or self._after_preview_base is None:
+            return
+        current = (self._current_develop_params_obj(), self._active_preset_key)
+        if self._undo_stack and self._undo_stack[-1][0] == current[0]:
+            return
+        self._undo_stack.append(current)
+        if len(self._undo_stack) > self._history_max:
+            self._undo_stack = self._undo_stack[-self._history_max :]
+        self._redo_stack.clear()
+        self._update_history_buttons()
+
+    def _apply_develop_params_to_widgets(
+        self,
+        params: DevelopParams,
+        *,
+        preset_key: str | None = None,
+    ) -> None:
+        self._auto_color_gains = tuple(float(g) for g in params.color_gains)  # type: ignore[assignment]
+        self._last_auto_diagnostics = None
+        widgets = (
             self.rgb_align_cb,
             self.auto_neutralize_cb,
             self.detail_slider,
@@ -1132,10 +1552,188 @@ class ComparisonViewer(QWidget):
             self.white_point_slider,
             self.gamma_slider,
             self.highlight_slider,
+            *self._advanced_color_sliders(),
+        )
+        for w in widgets:
+            w.blockSignals(True)
+        self.rgb_align_cb.setChecked(bool(params.rgb_align))
+        self.auto_neutralize_cb.setChecked(bool(params.auto_neutralize_color))
+        self.detail_slider.setValue(int(round(np.clip(params.detail_strength, 0.0, 2.0) * 100)))
+        self.mineral_slider.setValue(int(round(np.clip(params.mineral_saturation, 1.0, 6.0) * 100)))
+        self.black_point_slider.setValue(int(round(np.clip(params.black_point, 0.0, 0.25) * 1000)))
+        self.white_point_slider.setValue(int(round(np.clip(params.white_point, 0.10, 1.00) * 100)))
+        self.gamma_slider.setValue(int(round(np.clip(params.gamma, 0.50, 2.00) * 100)))
+        self.highlight_slider.setValue(int(round(np.clip(params.highlight_protection, 0.0, 1.0) * 100)))
+        self.temperature_slider.setValue(int(round(np.clip(params.temperature, -100.0, 100.0))))
+        self.tint_slider.setValue(int(round(np.clip(params.tint, -100.0, 100.0))))
+        self.vibrance_slider.setValue(int(round(np.clip(params.vibrance, -100.0, 100.0))))
+        self.sat_red_ochre_slider.setValue(int(round(np.clip(params.sat_red_ochre, -100.0, 100.0))))
+        self.sat_yellow_slider.setValue(int(round(np.clip(params.sat_yellow, -100.0, 100.0))))
+        self.sat_blue_cyan_slider.setValue(int(round(np.clip(params.sat_blue_cyan, -100.0, 100.0))))
+        for w in widgets:
+            w.blockSignals(False)
+
+        self._set_active_preset_button(preset_key)
+        self._update_develop_labels()
+        self.histogram_widget.set_level_markers(
+            black_point=self.black_point_slider.value() / 1000.0,
+            white_point=self.white_point_slider.value() / 100.0,
+        )
+
+    def undo_develop(self) -> bool:
+        """Deshace el último cambio de revelado (Ctrl+Z)."""
+        if not self.can_undo():
+            return False
+        self._restoring_history = True
+        try:
+            popped = self._undo_stack.pop()
+            self._redo_stack.append(popped)
+            prev_params, prev_preset = self._undo_stack[-1]
+            self._apply_develop_params_to_widgets(prev_params, preset_key=prev_preset)
+        finally:
+            self._restoring_history = False
+        self._update_history_buttons()
+        self._dispatch_preview_develop()
+        return True
+
+    def redo_develop(self) -> bool:
+        """Rehace el cambio de revelado deshecho (Ctrl+Y)."""
+        if not self.can_redo():
+            return False
+        self._restoring_history = True
+        try:
+            next_state = self._redo_stack.pop()
+            self._undo_stack.append(next_state)
+            next_params, next_preset = next_state
+            self._apply_develop_params_to_widgets(next_params, preset_key=next_preset)
+        finally:
+            self._restoring_history = False
+        self._update_history_buttons()
+        self._dispatch_preview_develop()
+        return True
+
+    def save_develop_preset_to_path(self, path: Path | str, name: str = "") -> Path:
+        """Guarda los parámetros actuales de revelado en un archivo JSON auditable."""
+        target = Path(path)
+        if target.suffix.lower() != ".json":
+            target = target.with_suffix(".json")
+        preset_name = name.strip() or target.stem
+        payload = develop_params_to_preset_dict(self._current_develop_params_obj(), name=preset_name)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        return target
+
+    def load_develop_preset_from_path(self, path: Path | str) -> DevelopParams:
+        """Carga y aplica un preset de revelado ``.json`` validando esquema y rangos."""
+        src = Path(path)
+        try:
+            raw_text = src.read_text(encoding="utf-8")
+            payload = json.loads(raw_text)
+        except Exception as exc:
+            raise ValueError(f"No se pudo leer el archivo JSON de preset: {exc}") from exc
+        params = develop_params_from_preset_dict(payload)
+        self._apply_develop_params_to_widgets(params, preset_key=None)
+        self._commit_history_snapshot()
+        self._dispatch_preview_develop()
+        preset_name = str(payload.get("name") or src.stem)
+        self.develop_status_label.setText(f"Preset cargado: {preset_name}")
+        self.develop_status_label.setToolTip(f"Preset cargado desde {src}")
+        return params
+
+    def _on_save_preset_clicked(self) -> None:
+        if self._after_preview_base is None:
+            return
+        default_dir = (
+            self._loaded_stack_path.parent
+            if self._loaded_stack_path is not None
+            else (
+                self._result.output_path.parent
+                if self._result is not None
+                else Path.home()
+            )
+        )
+        selected, _ = QFileDialog.getSaveFileName(
+            self,
+            "Guardar preset de revelado ASTRA",
+            str(default_dir / "mi_preset_astra.json"),
+            "Presets ASTRA (*.json)",
+        )
+        if not selected:
+            return
+        try:
+            saved = self.save_develop_preset_to_path(Path(selected))
+            self.develop_status_label.setText(f"Preset guardado: {saved.name}")
+            self.develop_status_label.setToolTip(str(saved))
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                "Error al guardar preset",
+                f"No se pudo guardar el preset de revelado:\n{exc}",
+            )
+
+    def _on_load_preset_clicked(self) -> None:
+        if self._after_preview_base is None:
+            return
+        default_dir = (
+            self._loaded_stack_path.parent
+            if self._loaded_stack_path is not None
+            else (
+                self._result.output_path.parent
+                if self._result is not None
+                else Path.home()
+            )
+        )
+        selected, _ = QFileDialog.getOpenFileName(
+            self,
+            "Cargar preset de revelado ASTRA",
+            str(default_dir),
+            "Presets ASTRA (*.json);;Todos los archivos (*)",
+        )
+        if not selected:
+            return
+        try:
+            self.load_develop_preset_from_path(Path(selected))
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                "Preset inválido",
+                f"No se pudo cargar el preset seleccionado:\n{exc}",
+            )
+
+    def _set_develop_enabled(self, enabled: bool) -> None:
+        for w in (
+            self.preset_raw_btn,
+            self.preset_balanced_btn,
+            self.preset_max_btn,
+            self.preset_mineral_btn,
+            self.auto_develop_btn,
+            self.reset_develop_btn,
+            self.save_preset_btn,
+            self.load_preset_btn,
+            self.rgb_align_cb,
+            self.auto_neutralize_cb,
+            self.detail_slider,
+            self.mineral_slider,
+            self.black_point_slider,
+            self.white_point_slider,
+            self.gamma_slider,
+            self.highlight_slider,
+            self.advanced_color_toggle_btn,
+            self.temperature_slider,
+            self.tint_slider,
+            self.vibrance_slider,
+            self.sat_red_ochre_slider,
+            self.sat_yellow_slider,
+            self.sat_blue_cyan_slider,
+            self.reset_color_btn,
             self.export_btn,
             self.open_folder_btn,
         ):
             w.setEnabled(enabled)
+        self._update_history_buttons()
 
     def get_develop_params(self) -> dict[str, Any]:
         return {
@@ -1148,6 +1746,12 @@ class ComparisonViewer(QWidget):
             "gamma": self.gamma_slider.value() / 100.0,
             "highlight_protection": self.highlight_slider.value() / 100.0,
             "color_gains": self._auto_color_gains,
+            "temperature": float(self.temperature_slider.value()),
+            "tint": float(self.tint_slider.value()),
+            "vibrance": float(self.vibrance_slider.value()),
+            "sat_red_ochre": float(self.sat_red_ochre_slider.value()),
+            "sat_yellow": float(self.sat_yellow_slider.value()),
+            "sat_blue_cyan": float(self.sat_blue_cyan_slider.value()),
         }
 
     def is_develop_active(self) -> bool:
@@ -1161,11 +1765,18 @@ class ComparisonViewer(QWidget):
             or p["white_point"] < 1.0
             or abs(p["gamma"] - 1.0) > 1e-6
             or p["highlight_protection"] > 0.0
+            or abs(p["temperature"]) > 1e-6
+            or abs(p["tint"]) > 1e-6
+            or abs(p["vibrance"]) > 1e-6
+            or abs(p["sat_red_ochre"]) > 1e-6
+            or abs(p["sat_yellow"]) > 1e-6
+            or abs(p["sat_blue_cyan"]) > 1e-6
             or any(abs(g - 1.0) > 1e-6 for g in p["color_gains"])
         )
 
     def _set_active_preset_button(self, preset_key: str | None) -> None:
         """Marca exclusivamente el botón de preset activo (o desmarca todos si ``None``)."""
+        self._active_preset_key = preset_key
         for key, btn in self._preset_buttons.items():
             btn.blockSignals(True)
             btn.setChecked(key == preset_key)
@@ -1174,6 +1785,7 @@ class ComparisonViewer(QWidget):
     def _on_rgb_align_toggled(self, _checked: bool) -> None:
         self._set_active_preset_button(None)
         self._last_auto_diagnostics = None
+        self._commit_history_snapshot()
         self._schedule_develop()
 
     def _on_auto_neutralize_toggled(self, checked: bool) -> None:
@@ -1181,6 +1793,7 @@ class ComparisonViewer(QWidget):
             self._auto_color_gains = (1.0, 1.0, 1.0)
         self._set_active_preset_button(None)
         self._last_auto_diagnostics = None
+        self._commit_history_snapshot()
         self._schedule_develop()
 
     def apply_develop_preset(self, preset_key: str) -> None:
@@ -1206,6 +1819,7 @@ class ComparisonViewer(QWidget):
             self.white_point_slider,
             self.gamma_slider,
             self.highlight_slider,
+            *self._advanced_color_sliders(),
         )
         for w in widgets:
             w.blockSignals(True)
@@ -1217,11 +1831,14 @@ class ComparisonViewer(QWidget):
         self.white_point_slider.setValue(100)
         self.gamma_slider.setValue(gamma_v)
         self.highlight_slider.setValue(hl_v)
+        for sl in self._advanced_color_sliders():
+            sl.setValue(0)
         for w in widgets:
             w.blockSignals(False)
 
         self._set_active_preset_button(effective_key)
         self._update_develop_labels()
+        self._commit_history_snapshot()
         self._dispatch_preview_develop()
 
     def apply_auto_develop(self) -> dict[str, Any] | None:
@@ -1247,6 +1864,7 @@ class ComparisonViewer(QWidget):
             self.white_point_slider,
             self.gamma_slider,
             self.highlight_slider,
+            *self._advanced_color_sliders(),
         )
         for w in widgets:
             w.blockSignals(True)
@@ -1258,16 +1876,23 @@ class ComparisonViewer(QWidget):
         self.white_point_slider.setValue(int(round(np.clip(suggested.white_point, 0.10, 1.00) * 100)))
         self.gamma_slider.setValue(int(round(np.clip(suggested.gamma, 0.50, 2.00) * 100)))
         self.highlight_slider.setValue(int(round(np.clip(suggested.highlight_protection, 0.0, 1.0) * 100)))
+        for sl in self._advanced_color_sliders():
+            sl.setValue(0)
         for w in widgets:
             w.blockSignals(False)
 
         self._set_active_preset_button("auto")
         self._update_develop_labels()
+        self._commit_history_snapshot()
         summary = f"Auto-revelado científico: {diagnostics['summary']}"
         self.develop_status_label.setText(summary)
         self.develop_status_label.setToolTip(summary)
         self._dispatch_preview_develop()
         return diagnostics
+
+    @staticmethod
+    def _fmt_signed_int(val: int) -> str:
+        return f"{val:+d}" if val != 0 else "0"
 
     def _update_develop_labels(self) -> None:
         self.detail_val_label.setText(f"{self.detail_slider.value() / 100.0:.2f}")
@@ -1276,11 +1901,21 @@ class ComparisonViewer(QWidget):
         self.white_point_val_label.setText(f"{self.white_point_slider.value() / 100.0:.2f}")
         self.gamma_val_label.setText(f"{self.gamma_slider.value() / 100.0:.2f}")
         self.highlight_val_label.setText(f"{self.highlight_slider.value() / 100.0:.2f}")
+        self.temperature_val_label.setText(self._fmt_signed_int(self.temperature_slider.value()))
+        self.tint_val_label.setText(self._fmt_signed_int(self.tint_slider.value()))
+        self.vibrance_val_label.setText(self._fmt_signed_int(self.vibrance_slider.value()))
+        self.sat_red_ochre_val_label.setText(self._fmt_signed_int(self.sat_red_ochre_slider.value()))
+        self.sat_yellow_val_label.setText(self._fmt_signed_int(self.sat_yellow_slider.value()))
+        self.sat_blue_cyan_val_label.setText(self._fmt_signed_int(self.sat_blue_cyan_slider.value()))
 
     def _on_develop_slider_changed(self) -> None:
         self._set_active_preset_button(None)
         self._last_auto_diagnostics = None
         self._update_develop_labels()
+        self.histogram_widget.set_level_markers(
+            black_point=self.black_point_slider.value() / 1000.0,
+            white_point=self.white_point_slider.value() / 100.0,
+        )
         self._schedule_develop()
 
     def _schedule_develop(self) -> None:
@@ -1364,6 +1999,7 @@ class ComparisonViewer(QWidget):
         rgb_shifts: dict[str, dict[str, int | float]] | None,
         params: dict[str, Any],
         applied_meta: dict[str, Any] | None = None,
+        hist_data: dict[str, Any] | None = None,
     ) -> None:
         # Guardar caché de RGB Align aunque llegue otra actualización de sliders
         if rgb_aligned_cache is not None:
@@ -1373,6 +2009,13 @@ class ComparisonViewer(QWidget):
         # Descartar resultados obsoletos si el usuario siguió moviendo deslizadores
         if request_id != self._latest_request_id:
             return
+
+        if hist_data is not None:
+            self.histogram_widget.set_histogram(
+                hist_data,
+                black_point=float(params.get("black_point", 0.0)),
+                white_point=float(params.get("white_point", 1.0)),
+            )
 
         self._after_pixmap_cached = QPixmap.fromImage(qimg)
         self.after_pane.set_pixmap(
@@ -1397,6 +2040,12 @@ class ComparisonViewer(QWidget):
             or params.get("white_point", 1.0) < 1.0
             or abs(params.get("gamma", 1.0) - 1.0) > 1e-6
             or params["highlight_protection"] > 0.0
+            or abs(float(params.get("temperature", 0.0))) > 1e-6
+            or abs(float(params.get("tint", 0.0))) > 1e-6
+            or abs(float(params.get("vibrance", 0.0))) > 1e-6
+            or abs(float(params.get("sat_red_ochre", 0.0))) > 1e-6
+            or abs(float(params.get("sat_yellow", 0.0))) > 1e-6
+            or abs(float(params.get("sat_blue_cyan", 0.0))) > 1e-6
             or any(abs(float(g) - 1.0) > 1e-6 for g in params.get("color_gains", (1.0, 1.0, 1.0)))
         ):
             self.develop_status_label.setText(
@@ -1413,6 +2062,20 @@ class ComparisonViewer(QWidget):
             return
 
         extra = ""
+        adv_parts: list[str] = []
+        for label, key in (
+            ("Temp", "temperature"),
+            ("Matiz", "tint"),
+            ("Vib", "vibrance"),
+            ("Rojo", "sat_red_ochre"),
+            ("Amar", "sat_yellow"),
+            ("Azul", "sat_blue_cyan"),
+        ):
+            val = int(round(float(params.get(key, 0.0))))
+            if val != 0:
+                adv_parts.append(f"{label}={val:+d}")
+        if adv_parts:
+            extra += " · " + " · ".join(adv_parts)
         if neut_diag:
             extra += f" · {neut_diag}"
         elif params.get("auto_neutralize_color", False):
@@ -1520,6 +2183,7 @@ class ComparisonViewer(QWidget):
             self.white_point_slider,
             self.gamma_slider,
             self.highlight_slider,
+            *self._advanced_color_sliders(),
         )
         for w in reset_widgets:
             w.blockSignals(True)
@@ -1531,10 +2195,23 @@ class ComparisonViewer(QWidget):
         self.white_point_slider.setValue(100)
         self.gamma_slider.setValue(100)
         self.highlight_slider.setValue(0)
+        for sl in self._advanced_color_sliders():
+            sl.setValue(0)
         for w in reset_widgets:
             w.blockSignals(False)
         self._set_active_preset_button("raw")
         self._update_develop_labels()
+        self._reset_history("raw")
+        hist_src = (
+            self._after_preview_base[:, :, ::-1]
+            if (self._after_is_bgr and self._after_preview_base.ndim == 3 and self._after_preview_base.shape[2] == 3)
+            else self._after_preview_base
+        )
+        self.histogram_widget.set_histogram(
+            compute_rgb_histogram(hist_src, bins=256, max_value=self._image_max_value),
+            black_point=0.0,
+            white_point=1.0,
+        )
         self.develop_status_label.setText(
             "Mostrando apilado crudo sin revelado post-apilado."
         )
@@ -1685,6 +2362,7 @@ class ComparisonViewer(QWidget):
             self.white_point_slider,
             self.gamma_slider,
             self.highlight_slider,
+            *self._advanced_color_sliders(),
         )
         for w_ctrl in reset_widgets:
             w_ctrl.blockSignals(True)
@@ -1696,10 +2374,18 @@ class ComparisonViewer(QWidget):
         self.white_point_slider.setValue(100)
         self.gamma_slider.setValue(100)
         self.highlight_slider.setValue(0)
+        for sl in self._advanced_color_sliders():
+            sl.setValue(0)
         for w_ctrl in reset_widgets:
             w_ctrl.blockSignals(False)
         self._set_active_preset_button(None if auto_cast_detected else "raw")
         self._update_develop_labels()
+        self._reset_history(None if auto_cast_detected else "raw")
+        self.histogram_widget.set_histogram(
+            compute_rgb_histogram(self._after_preview_base, bins=256, max_value=self._image_max_value),
+            black_point=0.0,
+            white_point=1.0,
+        )
         if auto_cast_detected:
             self.develop_status_label.setText(
                 f"Dominante de color detectada (desv. {cast_dev:.2f}): Balance de color neutro "

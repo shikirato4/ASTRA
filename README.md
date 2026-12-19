@@ -6,7 +6,7 @@
 
 **ASTRA** (*Astronomical Scientific Tracking, Registration & Analysis* — nombre provisional) es una plataforma astronómica de escritorio open source para **Windows y Linux**, diseñada para el procesamiento científico verificable de datos observacionales.
 
-> **Versión actual:** `0.2.0` *(Superresolución multiframe Drizzle `1.5×/2.0×`, Mapas de Confianza píxel a píxel, apertura directa de apilados TIFF/FITS, neutralización física de color RAW/PIPP, niveles Punto negro/Punto blanco/Gamma, Auto-revelado determinista y visor 60 FPS con modo Cortina)*  
+> **Versión actual:** `0.2.1` *(Superresolución multiframe Drizzle `1.5×/2.0×`, Mapas de Confianza píxel a píxel, apertura directa de apilados TIFF/FITS, neutralización física de color RAW/PIPP, niveles Punto negro/Punto blanco/Gamma, **Color avanzado** tipo Lightroom, **Histograma RGB en vivo**, **Deshacer/Rehacer**, **Presets `.json`**, Auto-revelado determinista, visor 60 FPS con modo Cortina y CI/CD en GitHub Actions)*  
 > **Repositorio:** [https://github.com/shikirato4/ASTRA](https://github.com/shikirato4/ASTRA) · **Licencia:** MIT ([LICENSE](LICENSE))
 
 ![ASTRA — Apilado Multipunto + Revelado Luna Mineral](docs/assets/astra_v01_develop.png)
@@ -15,19 +15,31 @@
 
 ---
 
-## Descarga (Windows 64-bit)
+## Instalación rápida (Windows)
 
-Ejecutable independiente listo para usar en Windows 64-bit (sin instalar Python):
+Ejecutable independiente listo para usar en **Windows 64-bit** — **no requiere instalar Python ni ninguna dependencia adicional**.
 
-- **Descarga directa (`.exe`):** [ASTRA-0.2.0-win64.exe](https://github.com/shikirato4/ASTRA/releases/download/v0.2.0/ASTRA-0.2.0-win64.exe)
-- **Checksums SHA-256:** [SHA256SUMS.txt](https://github.com/shikirato4/ASTRA/releases/download/v0.2.0/SHA256SUMS.txt)
-- **Todos los releases:** [GitHub Releases (`latest`)](https://github.com/shikirato4/ASTRA/releases/latest)
+1. **Descarga el ejecutable desde Releases (`v0.2.1`):**
+   - **Descarga directa (`.exe`):** [ASTRA-0.2.1-win64.exe](https://github.com/shikirato4/ASTRA/releases/download/v0.2.1/ASTRA-0.2.1-win64.exe)
+   - **Checksums SHA-256:** [SHA256SUMS.txt](https://github.com/shikirato4/ASTRA/releases/download/v0.2.1/SHA256SUMS.txt)
+   - **Página del release:** [GitHub Releases (`v0.2.1`)](https://github.com/shikirato4/ASTRA/releases/tag/v0.2.1)
 
-Verifica la integridad en PowerShell antes de abrirlo:
-```powershell
-Get-FileHash .\ASTRA-0.2.0-win64.exe -Algorithm SHA256
-Get-Content .\SHA256SUMS.txt
-```
+2. **Aviso de Windows SmartScreen:**
+   - Al ser software libre de código abierto sin un certificado comercial de pago, Windows puede mostrar la ventana azul *"Windows protegió su PC"* al abrirlo por primera vez.
+   - Haz clic en **`Más información`** → **`Ejecutar de todas formas`**.
+   - *(Opcional)* Si deseas verificar que el archivo descargado es idéntico al publicado, ejecuta en PowerShell y compara el código con `SHA256SUMS.txt`:
+     ```powershell
+     Get-FileHash .\ASTRA-0.2.1-win64.exe -Algorithm SHA256
+     Get-Content .\SHA256SUMS.txt
+     ```
+
+3. **Primer uso en 3 pasos:**
+   1. **Abre tu captura:** selecciona un video planetario/lunar **`.SER`** (en modo *Guided* o *Laboratory*), o carga directamente una imagen ya apilada con **`Abrir apilado (TIFF/FITS)...`**.
+   2. **Procesa y revela:** ejecuta el apilado (Global, Multipunto o Drizzle `1.5×/2.0×`) y ajusta el revelado en vivo usando los presets, Wavelets, Niveles, **Color avanzado**, **Histograma RGB en vivo**, **Deshacer/Rehacer (`Ctrl+Z` / `Ctrl+Y`)** o tus propios **Presets `.json`**.
+   3. **Exporta:** guarda el resultado en **TIFF 16/32-bit**, **PNG** o **FITS**; ASTRA generará automáticamente el archivo de trazabilidad **`.provenance.json`** junto a tu imagen sin tocar nunca tus datos originales.
+
+4. **Cómo reportar fallas o sugerencias:**
+   - Si encuentras algún error, comportamiento inesperado o tienes una idea de mejora, basta con enviar una **captura de pantalla** junto con el archivo **`.provenance.json`** generado (o abrir un [Issue en GitHub](https://github.com/shikirato4/ASTRA/issues)).
 
 Para compilar el ejecutable localmente desde el código fuente en Windows:
 ```powershell
@@ -48,15 +60,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\packaging\build_windows.ps
 
 ---
 
-## Estado actual (`v0.2.0`) vs. Roadmap
+## Estado actual (`v0.2.1`) vs. Roadmap
 
-| Área | Implementado en `v0.2.0` | Roadmap (`v0.3.0+`) |
+| Área | Implementado en `v0.2.1` | Roadmap (`v0.3.0+`) |
 |---|---|---|
 | **Entrada `.SER` y apilados** | Lector streaming `.SER` v3 (8/16-bit MONO, Bayer, RGB, BGR, timestamps), detección automática de `LittleEndian` invertido (PIPP/FireCapture) y `BGR → RGB`; **apertura directa de apilados TIFF/FITS** en solo lectura con SHA-256 en streaming | Lectura nativa de RAW DSLR (`.CR2`/`.NEF`/`.ARW`) y recuperación de archivos dañados |
 | **Calidad de frames** | Métricas clásicas `sobel_gradient_energy` y `laplacian_variance` en `float32` con paralelización CPU acotada (`ThreadPoolExecutor`) y orden determinista | Estimación de *seeing* por región y mapas de calidad local |
 | **Alineación, apilado y Drizzle** | Correlación de fase FFT `float32`/`complex64` con refinamiento subpíxel (**Global** y **Multipunto por APs** con fusión `sin²`), acumulador `float64` por bloques, **Superresolución Drizzle `1.5×`/`2.0×` en streaming** (Fruchter & Hook, 2002) con `pixfrac` y **Mapas de Confianza / cobertura** píxel a píxel | Deconvolución PSF avanzada y comparación multi-algoritmo |
-| **Revelado y exportación** | **Neutralización física de color por canal** (cielos de pedestal alto y tintes RAW/PIPP), niveles completos (**Punto negro**, **Punto blanco**, **Gamma**), **Wavelets *À Trous* 2D**, **RGB Align**, **`Luna Mineral` con máscara anti-cielo adaptativa**, **`Auto-revelado` determinista** (`suggest_develop_params`), protección de altas luces y exportación a **TIFF 16/32-bit**, **PNG** y **FITS** + `.provenance.json` | Calibración espectrofotométrica y perfiles por planeta |
-| **Interfaces y validación** | CLI `astra`, app de escritorio PySide6 `astra-ui` responsiva (Guided + Laboratory) con visor 60 FPS, modo **Cortina (Swipe)**, paneo sincronizado, pestaña **Mapa de confianza**, 5 presets marcables, estimador de RAM Drizzle en vivo, empaquetado Windows `.exe` y **61 pruebas automatizadas** | **`v0.3.0+`:** Restauración neuronal auditable (GPU local + mapa de residuales `AI Scientific Auditor`), Deep Sky, Solar y control de equipo (ASCOM/Alpaca/INDI) |
+| **Revelado y exportación** | **Neutralización física de color por canal** (cielos de pedestal alto y tintes RAW/PIPP), niveles completos (**Punto negro**, **Punto blanco**, **Gamma**), **Wavelets *À Trous* 2D**, **RGB Align**, **`Luna Mineral` con máscara anti-cielo adaptativa**, **Color avanzado** (Temperatura, Matiz, Intensidad y saturación selectiva por banda), **`Auto-revelado` determinista** (`suggest_develop_params`), protección de altas luces y exportación a **TIFF 16/32-bit**, **PNG** y **FITS** + `.provenance.json` | Calibración espectrofotométrica y perfiles por planeta |
+| **Interfaces y validación** | CLI `astra`, app de escritorio PySide6 `astra-ui` responsiva (Guided + Laboratory) con visor 60 FPS, modo **Cortina (Swipe)**, paneo sincronizado, **Histograma RGB en vivo**, **Deshacer/Rehacer (`Ctrl+Z`/`Ctrl+Y`)**, **Presets `.json`** guardables/cargables, pestaña **Mapa de confianza**, 5 presets marcables, estimador de RAM Drizzle en vivo, empaquetado Windows `.exe`, CI/CD en GitHub Actions y **69 pruebas automatizadas** | **`v0.3.0+`:** Restauración neuronal auditable (GPU local + mapa de residuales `AI Scientific Auditor`), Deep Sky, Solar y control de equipo (ASCOM/Alpaca/INDI) |
 
 ---
 

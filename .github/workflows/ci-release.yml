@@ -1,0 +1,75 @@
+name: ASTRA CI & Windows Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*.*.*"
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+jobs:
+  test-and-release:
+    name: Test & Build Windows (x64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install ASTRA and test dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev,all]"
+
+      - name: Run full pytest suite (offscreen, -W error)
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python -m pytest -W error -v
+
+      - name: Build Windows executable and run --self-check
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          python -m pip install pyinstaller
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\packaging\build_windows.ps1
+
+      - name: Publish or update GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $exe = (Get-ChildItem -Path "dist" -Filter "ASTRA-*-win64.exe" | Select-Object -First 1).FullName
+          $sums = (Resolve-Path "dist\SHA256SUMS.txt").Path
+          if (-not $exe) {
+            throw "No se encontró el ejecutable dist\ASTRA-*-win64.exe."
+          }
+
+          $exists = $true
+          try {
+            gh release view $tag | Out-Null
+          } catch {
+            $exists = $false
+          }
+
+          if ($exists) {
+            gh release upload $tag $exe $sums --clobber
+          } else {
+            gh release create $tag $exe $sums --title "ASTRA $tag" --generate-notes
+          }

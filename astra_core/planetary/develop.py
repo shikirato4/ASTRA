@@ -38,6 +38,12 @@ class DevelopParams:
     gamma: float = 1.0
     highlight_protection: float = 0.0
     color_gains: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    temperature: float = 0.0
+    tint: float = 0.0
+    vibrance: float = 0.0
+    sat_red_ochre: float = 0.0
+    sat_yellow: float = 0.0
+    sat_blue_cyan: float = 0.0
 
     def to_kwargs(self) -> dict[str, Any]:
         """Convierte los parámetros a kwargs directos para ``develop_planetary_image``."""
@@ -55,6 +61,12 @@ class DevelopParams:
             "gamma": float(self.gamma),
             "highlight_protection": float(self.highlight_protection),
             "color_gains": tuple(float(g) for g in self.color_gains),
+            "temperature": float(self.temperature),
+            "tint": float(self.tint),
+            "vibrance": float(self.vibrance),
+            "sat_red_ochre": float(self.sat_red_ochre),
+            "sat_yellow": float(self.sat_yellow),
+            "sat_blue_cyan": float(self.sat_blue_cyan),
         }
 
 
@@ -405,6 +417,154 @@ def _compute_mineral_sky_protection_mask(
     return mask
 
 
+def _apply_temperature_tint_inplace(
+    work: np.ndarray,
+    *,
+    temperature: float,
+    tint: float,
+) -> tuple[float, float, float]:
+    """Ajuste multiplicativo determinista de Temperatura y Matiz preservando luminancia Rec.709.
+
+    Como es estrictamente multiplicativo por canal, el cielo negro en ``0.0``
+    permanece exactamente en ``0.0`` (cero desplazamiento de pedestal).
+    """
+    t = float(temperature) / 100.0
+    m = float(tint) / 100.0
+
+    g_r = (1.0 + 0.25 * t) * (1.0 + 0.12 * m)
+    g_g = 1.0 - 0.22 * m
+    g_b = (1.0 - 0.25 * t) * (1.0 + 0.12 * m)
+
+    lum_gain = 0.2126 * g_r + 0.7152 * g_g + 0.0722 * g_b
+    if lum_gain > 1e-6:
+        g_r /= lum_gain
+        g_g /= lum_gain
+        g_b /= lum_gain
+
+    work[:, :, 0] *= np.float32(g_r)
+    work[:, :, 1] *= np.float32(g_g)
+    work[:, :, 2] *= np.float32(g_b)
+    return (round(g_r, 4), round(g_g, 4), round(g_b, 4))
+
+
+def _hue_cosine_band_weight(
+    hue_deg: np.ndarray,
+    center_deg: float,
+    half_width_deg: float,
+) -> np.ndarray:
+    """Ventana angular suave coseno² en ``[0, 1]`` centrada en ``center_deg`` (vectorizada ``float32``)."""
+    diff = np.abs(
+        ((hue_deg - np.float32(center_deg) + np.float32(180.0)) % np.float32(360.0))
+        - np.float32(180.0)
+    )
+    ratio = np.minimum(diff * np.float32(1.0 / half_width_deg), np.float32(1.0))
+    c = np.cos(ratio * np.float32(math.pi * 0.5))
+    c *= c
+    return c
+
+
+def _apply_vibrance_and_selective_saturation_inplace(
+    work: np.ndarray,
+    *,
+    peak_ref: float,
+    vibrance: float,
+    sat_red_ochre: float,
+    sat_yellow: float,
+    sat_blue_cyan: float,
+) -> None:
+    """Aplica Intensidad (Vibrance) y Saturación selectiva por banda en ``float32``.
+
+    - Preserva exactamente la luminancia Rec.709 ``Y`` y el matiz (hue) en cada píxel
+      al escalar la crominancia ``(RGB - Y)`` por un factor escalar no negativo ``sat_scale``.
+    - Multiplica todo efecto por la máscara anti-cielo adaptativa ``_compute_mineral_sky_protection_mask``
+      para que el cielo negro jamás reciba amplificación de ruido cromático.
+    """
+    if peak_ref <= 0.0:
+        return
+
+    inv_peak = np.float32(1.0 / peak_ref)
+    r = np.clip(work[:, :, 0] * inv_peak, np.float32(0.0), np.float32(1.0))
+    g = np.clip(work[:, :, 1] * inv_peak, np.float32(0.0), np.float32(1.0))
+    b = np.clip(work[:, :, 2] * inv_peak, np.float32(0.0), np.float32(1.0))
+
+    lum_n = (
+        np.float32(0.2126) * r
+        + np.float32(0.7152) * g
+        + np.float32(0.0722) * b
+    )
+    sky_mask = _compute_mineral_sky_protection_mask(lum_n, peak_ref=1.0)
+
+    cmax = np.maximum(np.maximum(r, g), b)
+    cmin = np.minimum(np.minimum(r, g), b)
+    delta = cmax - cmin
+
+    sat_scale = np.ones_like(lum_n, dtype=np.float32)
+
+    if abs(vibrance) > 1e-6:
+        sat = np.where(
+            cmax > np.float32(1e-6),
+            delta / np.maximum(cmax, np.float32(1e-6)),
+            np.float32(0.0),
+        )
+        v = np.float32(vibrance / 100.0)
+        if vibrance > 0.0:
+            # Inversamente proporcional a la saturación existente: realza tonos sutiles sin recortar los ya saturados
+            inv_sat = np.float32(1.0) - sat
+            vib_delta = v * np.float32(1.2) * (inv_sat * np.sqrt(np.maximum(inv_sat, np.float32(0.0))))
+        else:
+            vib_delta = v * (np.float32(1.0) - np.float32(0.5) * sat)
+        sat_scale += vib_delta * sky_mask
+
+    has_selective = (
+        abs(sat_red_ochre) > 1e-6
+        or abs(sat_yellow) > 1e-6
+        or abs(sat_blue_cyan) > 1e-6
+    )
+    if has_selective:
+        has_chroma = delta > np.float32(1e-6)
+        safe_delta = np.where(has_chroma, delta, np.float32(1.0))
+        hue = np.zeros_like(cmax, dtype=np.float32)
+        is_r = has_chroma & (cmax == r)
+        is_g = has_chroma & (~is_r) & (cmax == g)
+        is_b = has_chroma & (~is_r) & (~is_g)
+
+        if np.any(is_r):
+            hue[is_r] = np.float32(60.0) * (((g[is_r] - b[is_r]) / safe_delta[is_r]) % np.float32(6.0))
+        if np.any(is_g):
+            hue[is_g] = np.float32(60.0) * (((b[is_g] - r[is_g]) / safe_delta[is_g]) + np.float32(2.0))
+        if np.any(is_b):
+            hue[is_b] = np.float32(60.0) * (((r[is_b] - g[is_b]) / safe_delta[is_b]) + np.float32(4.0))
+
+        sel_delta = np.zeros_like(lum_n, dtype=np.float32)
+        if abs(sat_red_ochre) > 1e-6:
+            # Rojos / ocres / naranjas (~330°..60°, centro 15°, semiancho 45°)
+            sel_delta += np.float32(sat_red_ochre / 100.0) * _hue_cosine_band_weight(hue, 15.0, 45.0)
+        if abs(sat_yellow) > 1e-6:
+            # Amarillos / dorados (~20°..90°, centro 55°, semiancho 35°)
+            sel_delta += np.float32(sat_yellow / 100.0) * _hue_cosine_band_weight(hue, 55.0, 35.0)
+        if abs(sat_blue_cyan) > 1e-6:
+            # Azules / cianes (~155°..265°, centro 210°, semiancho 55°)
+            sel_delta += np.float32(sat_blue_cyan / 100.0) * _hue_cosine_band_weight(hue, 210.0, 55.0)
+
+        sel_factor = np.where(
+            sel_delta >= np.float32(0.0),
+            np.float32(1.0) + np.float32(1.5) * sel_delta,
+            np.maximum(np.float32(0.0), np.float32(1.0) + sel_delta),
+        )
+        sat_scale *= np.float32(1.0) + (sel_factor - np.float32(1.0)) * sky_mask
+
+    np.maximum(sat_scale, np.float32(0.0), out=sat_scale)
+
+    peak_f32 = np.float32(peak_ref)
+    r_out = np.clip(lum_n + (r - lum_n) * sat_scale, np.float32(0.0), np.float32(1.0))
+    g_out = np.clip(lum_n + (g - lum_n) * sat_scale, np.float32(0.0), np.float32(1.0))
+    b_out = np.clip(lum_n + (b - lum_n) * sat_scale, np.float32(0.0), np.float32(1.0))
+
+    work[:, :, 0] = r_out * peak_f32
+    work[:, :, 1] = g_out * peak_f32
+    work[:, :, 2] = b_out * peak_f32
+
+
 def develop_planetary_image(
     stacked_image: np.ndarray,
     *,
@@ -421,26 +581,28 @@ def develop_planetary_image(
     gamma: float = 1.0,
     highlight_protection: float = 0.0,
     color_gains: tuple[float, float, float] = (1.0, 1.0, 1.0),
+    temperature: float = 0.0,
+    tint: float = 0.0,
+    vibrance: float = 0.0,
+    sat_red_ochre: float = 0.0,
+    sat_yellow: float = 0.0,
+    sat_blue_cyan: float = 0.0,
     max_value: float | None = None,
     output_dtype: np.dtype | type = np.float64,
 ) -> DevelopResult:
     """Ejecuta el revelado científico no destructivo sobre una imagen ya apilada.
 
-    Etapas aplicadas en ``float32`` vectorizado:
-    1. **RGB Align automático** (si ``rgb_align=True`` en RGB): alinea R y B
-       respecto a G por correlación de fase FFT acotada a ``±max_rgb_shift``.
-    2. **Neutralización de fondo por canal + balance neutro de señal**
-       (si ``auto_neutralize_color=True`` o ``color_gains != (1, 1, 1)`` en RGB):
-       elimina tintes magenta/verdes tanto en el cielo oscuro como en la señal.
-    3. **Wavelets À Trous 2D en luminancia** (3 escalas B3-spline) con umbral
-       suave basado en MAD para no amplificar ruido del fondo oscuro.
-    4. **Luna Mineral** (``mineral_saturation``): suaviza y escala la crominancia
-       separada ``(RGB - Y)`` preservando ``Y`` y protegiendo el cielo oscuro con
-       una máscara suave de luminancia ``[0.02, 0.08]``.
-    5. **Niveles científicos** (``black_point`` en ``[0.0, 0.25]`` y ``gamma``
-       en ``[0.50, 2.00]`` en ``[0, 1]``).
-    6. **Protección de altas luces** (``highlight_protection``): compresión suave
-       en altas luces para evitar quemar cráteres brillantes.
+    Etapas deterministas aplicadas en ``float32`` vectorizado:
+    1. **RGB Align automático** (si ``rgb_align=True`` en RGB).
+    2. **Neutralización de fondo por canal + balance neutro de señal**.
+    3. **Niveles lineales científicos** (``black_point`` y ``white_point``).
+    4. **Temperatura y Matiz** (``temperature``, ``tint`` en ``[-100, 100]``).
+    5. **Wavelets À Trous 2D en luminancia** (3 escalas B3-spline + umbral MAD).
+    6. **Gamma y Protección de altas luces** (``gamma``, ``highlight_protection``).
+    7. **Luna Mineral** (``mineral_saturation`` con máscara anti-cielo adaptativa).
+    8. **Intensidad (Vibrance) y Saturación selectiva por banda**
+       (``vibrance``, ``sat_red_ochre``, ``sat_yellow``, ``sat_blue_cyan``),
+       preservando matiz y protegiendo el cielo negro.
     """
     if max_rgb_shift < 0:
         raise ValueError(f"max_rgb_shift debe ser >= 0, recibido: {max_rgb_shift}.")
@@ -466,6 +628,16 @@ def develop_planetary_image(
         raise ValueError(
             f"color_gains debe contener 3 ganancias finitas > 0, recibido: {color_gains!r}."
         )
+    for cname, cval in (
+        ("temperature", temperature),
+        ("tint", tint),
+        ("vibrance", vibrance),
+        ("sat_red_ochre", sat_red_ochre),
+        ("sat_yellow", sat_yellow),
+        ("sat_blue_cyan", sat_blue_cyan),
+    ):
+        if not (-100.0 <= float(cval) <= 100.0):
+            raise ValueError(f"{cname} debe estar en [-100.0, 100.0], recibido: {cval}.")
 
     src = np.asarray(stacked_image)
     if src.ndim not in (2, 3) or (src.ndim == 3 and src.shape[2] != 3):
@@ -540,8 +712,7 @@ def develop_planetary_image(
     elif auto_neutralize_color and not is_rgb:
         warnings.append("Neutralización de color omitida: la imagen es monocroma.")
 
-    # 2b. Niveles lineales científicos (Punto negro y Punto blanco) antes de Wavelets y Luna Mineral
-    # para expandir capturas comprimidas (tras restar cielo alto) al rango dinámico real.
+    # 3. Niveles lineales científicos (Punto negro y Punto blanco)
     if (black_point > 0.0 or white_point < 1.0) and float(peak_ref) > 0.0:
         inv_peak = np.float32(1.0 / float(peak_ref))
         work *= inv_peak
@@ -556,9 +727,19 @@ def develop_planetary_image(
             np.clip(work, np.float32(0.0), np.float32(1.0), out=work)
         work *= peak_ref
 
-    # 3. Separación Luminancia / Crominancia (solo si hay wavelets o saturación mineral)
-    need_lum_chroma = detail_strength > 0.0 or (is_rgb and abs(mineral_saturation - 1.0) > 1e-6)
-    if need_lum_chroma:
+    # 4. Temperatura y Matiz (ajuste multiplicativo preservando luminancia y cielo en 0.0)
+    if abs(temperature) > 1e-6 or abs(tint) > 1e-6:
+        if is_rgb:
+            _apply_temperature_tint_inplace(work, temperature=temperature, tint=tint)
+            if highlight_protection <= 0.0:
+                np.clip(work, np.float32(0.0), peak_ref, out=work)
+            else:
+                np.maximum(work, np.float32(0.0), out=work)
+        else:
+            warnings.append("Temperatura/Matiz omitidos: la imagen es monocroma.")
+
+    # 5. Wavelets À Trous 2D en luminancia (3 escalas B3-spline en float32)
+    if detail_strength > 0.0 and work.shape[0] >= 8 and work.shape[1] >= 8:
         if is_rgb:
             lum = _to_luminance_f32(work)
             chroma = work - lum[:, :, np.newaxis]
@@ -566,88 +747,59 @@ def develop_planetary_image(
             lum = work
             chroma = None
 
-        # 3a. Wavelets À Trous 2D en luminancia (3 escalas B3-spline en float32)
-        if detail_strength > 0.0 and lum.shape[0] >= 8 and lum.shape[1] >= 8:
-            c1 = _atrous_b3_smooth(lum, step=1)
-            w1 = lum - c1
-            c2 = _atrous_b3_smooth(c1, step=2)
-            w2 = c1 - c2
-            del c1
-            c3 = _atrous_b3_smooth(c2, step=4)
-            w3 = c2 - c3
-            del c2
+        c1 = _atrous_b3_smooth(lum, step=1)
+        w1 = lum - c1
+        c2 = _atrous_b3_smooth(c1, step=2)
+        w2 = c1 - c2
+        del c1
+        c3 = _atrous_b3_smooth(c2, step=4)
+        w3 = c2 - c3
+        del c2
 
-            # Estimador robusto de ruido MAD sobre muestra del plano más fino w1
-            sy = max(1, w1.shape[0] // 256)
-            sx = max(1, w1.shape[1] // 256)
-            w1_sample = w1[::sy, ::sx]
-            med_w1 = float(np.median(w1_sample))
-            sigma_w1 = 1.4826 * float(np.median(np.abs(w1_sample - np.float32(med_w1))))
+        # Estimador robusto de ruido MAD sobre muestra del plano más fino w1
+        sy = max(1, w1.shape[0] // 256)
+        sx = max(1, w1.shape[1] // 256)
+        w1_sample = w1[::sy, ::sx]
+        med_w1 = float(np.median(w1_sample))
+        sigma_w1 = 1.4826 * float(np.median(np.abs(w1_sample - np.float32(med_w1))))
 
-            thr1 = sigma_w1 * (1.5 + 3.0 * denoise_strength)
-            thr2 = sigma_w1 * (0.75 + 1.5 * denoise_strength)
+        thr1 = sigma_w1 * (1.5 + 3.0 * denoise_strength)
+        thr2 = sigma_w1 * (0.75 + 1.5 * denoise_strength)
 
-            w1_sig = _soft_threshold(w1, thr1)
-            w2_sig = _soft_threshold(w2, thr2)
+        w1_sig = _soft_threshold(w1, thr1)
+        w2_sig = _soft_threshold(w2, thr2)
 
-            noise_atten = np.float32(max(0.25, 1.0 - 0.35 * denoise_strength))
-            w1 -= w1_sig
-            w1 *= noise_atten
-            w1_sig *= np.float32(1.0 + detail_strength * fine_scale)
-            w1 += w1_sig
-            del w1_sig
+        noise_atten = np.float32(max(0.25, 1.0 - 0.35 * denoise_strength))
+        w1 -= w1_sig
+        w1 *= noise_atten
+        w1_sig *= np.float32(1.0 + detail_strength * fine_scale)
+        w1 += w1_sig
+        del w1_sig
 
-            w2_sig *= np.float32(detail_strength * medium_scale)
-            w2 += w2_sig
-            del w2_sig
+        w2_sig *= np.float32(detail_strength * medium_scale)
+        w2 += w2_sig
+        del w2_sig
 
-            w3 *= np.float32(1.0 + 0.2 * detail_strength)
+        w3 *= np.float32(1.0 + 0.2 * detail_strength)
 
-            lum = c3
-            lum += w3
-            lum += w2
-            lum += w1
-            del w1, w2, w3
+        lum = c3
+        lum += w3
+        lum += w2
+        lum += w1
+        del w1, w2, w3
 
-            if highlight_protection <= 0.0:
-                np.clip(lum, np.float32(0.0), peak_ref, out=lum)
-            else:
-                np.maximum(lum, np.float32(0.0), out=lum)
+        if highlight_protection <= 0.0:
+            np.clip(lum, np.float32(0.0), peak_ref, out=lum)
+        else:
+            np.maximum(lum, np.float32(0.0), out=lum)
 
-        # 4. Luna Mineral (realce de crominancia suavizada preservando luminancia Y y cielo negro)
         if is_rgb and chroma is not None:
-            if abs(mineral_saturation - 1.0) > 1e-6:
-                sat_f32 = np.float32(mineral_saturation)
-                # Máscara suave de protección de cielo en [0.02, 0.08] cuando amplificamos saturación
-                sky_mask = (
-                    _compute_mineral_sky_protection_mask(lum, peak_ref=float(peak_ref))
-                    if mineral_saturation > 1.0
-                    else None
-                )
-                if chroma.shape[0] >= 8 and chroma.shape[1] >= 8:
-                    for ch in range(3):
-                        orig_c = chroma[:, :, ch]
-                        sm = _atrous_b3_smooth(orig_c, step=1)
-                        if mineral_saturation > 2.5:
-                            sm = _atrous_b3_smooth(sm, step=2)
-                        sm *= sat_f32
-                        if sky_mask is not None:
-                            chroma[:, :, ch] = orig_c + (sm - orig_c) * sky_mask
-                        else:
-                            chroma[:, :, ch] = sm
-                else:
-                    if sky_mask is not None:
-                        chroma *= (
-                            np.float32(1.0) + (sat_f32 - np.float32(1.0)) * sky_mask
-                        )[:, :, np.newaxis]
-                    else:
-                        chroma *= sat_f32
             work = chroma
             work += lum[:, :, np.newaxis]
         else:
             work = lum
 
-    # 5. Gamma en [0, 1] tras niveles lineales y antes de protección de altas luces
+    # 6a. Gamma en [0, 1] tras Wavelets y antes de protección de altas luces
     if abs(gamma - 1.0) > 1e-6 and float(peak_ref) > 0.0:
         inv_peak = np.float32(1.0 / float(peak_ref))
         work *= inv_peak
@@ -660,7 +812,7 @@ def develop_planetary_image(
             work[in_unit] = np.power(work[in_unit], inv_gamma)
         work *= peak_ref
 
-    # 6. Protección de altas luces (roll-off suave tipo tanh sobre hombro en float32)
+    # 6b. Protección de altas luces (roll-off suave tipo tanh sobre hombro en float32)
     if highlight_protection > 0.0 and float(peak_ref) > 0.0:
         inv_peak = np.float32(1.0 / float(peak_ref))
         work *= inv_peak
@@ -672,6 +824,56 @@ def develop_planetary_image(
             excess = (work[above] - shoulder) / headroom
             work[above] = shoulder + headroom * np.tanh(excess)
         work *= peak_ref
+
+    # 7. Luna Mineral (realce de crominancia suavizada preservando luminancia Y y cielo negro)
+    if is_rgb and abs(mineral_saturation - 1.0) > 1e-6:
+        lum_m = _to_luminance_f32(work)
+        chroma_m = work - lum_m[:, :, np.newaxis]
+        sat_f32 = np.float32(mineral_saturation)
+        sky_mask = (
+            _compute_mineral_sky_protection_mask(lum_m, peak_ref=float(peak_ref))
+            if mineral_saturation > 1.0
+            else None
+        )
+        if chroma_m.shape[0] >= 8 and chroma_m.shape[1] >= 8:
+            for ch in range(3):
+                orig_c = chroma_m[:, :, ch]
+                sm = _atrous_b3_smooth(orig_c, step=1)
+                if mineral_saturation > 2.5:
+                    sm = _atrous_b3_smooth(sm, step=2)
+                sm *= sat_f32
+                if sky_mask is not None:
+                    chroma_m[:, :, ch] = orig_c + (sm - orig_c) * sky_mask
+                else:
+                    chroma_m[:, :, ch] = sm
+        else:
+            if sky_mask is not None:
+                chroma_m *= (
+                    np.float32(1.0) + (sat_f32 - np.float32(1.0)) * sky_mask
+                )[:, :, np.newaxis]
+            else:
+                chroma_m *= sat_f32
+        work = chroma_m
+        work += lum_m[:, :, np.newaxis]
+
+    # 8. Intensidad (Vibrance) y Saturación selectiva por banda (protegidas por máscara anti-cielo)
+    selective_color_applied = (
+        abs(sat_red_ochre) > 1e-6
+        or abs(sat_yellow) > 1e-6
+        or abs(sat_blue_cyan) > 1e-6
+    )
+    if abs(vibrance) > 1e-6 or selective_color_applied:
+        if is_rgb:
+            _apply_vibrance_and_selective_saturation_inplace(
+                work,
+                peak_ref=float(peak_ref),
+                vibrance=vibrance,
+                sat_red_ochre=sat_red_ochre,
+                sat_yellow=sat_yellow,
+                sat_blue_cyan=sat_blue_cyan,
+            )
+        else:
+            warnings.append("Intensidad/Saturación selectiva omitidas: la imagen es monocroma.")
 
     np.clip(work, np.float32(0.0), peak_ref, out=work)
 
@@ -688,6 +890,13 @@ def develop_planetary_image(
         "white_point": float(white_point),
         "gamma": float(gamma),
         "highlight_protection": float(highlight_protection),
+        "temperature": float(temperature),
+        "tint": float(tint),
+        "vibrance": float(vibrance),
+        "sat_red_ochre": float(sat_red_ochre),
+        "sat_yellow": float(sat_yellow),
+        "sat_blue_cyan": float(sat_blue_cyan),
+        "selective_color_applied": bool(selective_color_applied),
     }
     if applied_color_gains is not None:
         params["color_gains"] = [round(float(g), 4) for g in applied_color_gains]
@@ -909,3 +1118,197 @@ def suggest_develop_params(
         "summary": " · ".join(summary_parts),
     }
     return params, diagnostics
+
+
+DEVELOP_PRESET_SCHEMA = "astra_develop_preset_v1"
+
+
+def compute_rgb_histogram(
+    image: np.ndarray,
+    bins: int = 256,
+    *,
+    max_value: float | None = None,
+) -> dict[str, Any]:
+    """Calcula el histograma RGB + luminancia vectorizado en NumPy sobre ``[0, 1]``.
+
+    Devuelve un diccionario con:
+    - ``r``, ``g``, ``b``, ``l``: ``np.ndarray`` (``int64``) de longitud ``bins``
+      (en monocromo ``r``, ``g``, ``b`` son copias de ``l``).
+    - ``is_rgb``: ``bool`` indicando si la entrada es RGB 3 canales.
+    - ``total_pixels``: número total de píxeles contabilizados.
+    - ``clipped_low_pct``: porcentaje de píxeles en sombras recortadas (``<= 0.005``).
+    - ``clipped_high_pct``: porcentaje de píxeles con recorte en altas luces (``>= 0.995``).
+    """
+    if bins < 2 or bins > 65536:
+        raise ValueError(f"bins debe estar en [2, 65536], recibido: {bins}.")
+
+    src = np.asarray(image)
+    if src.ndim not in (2, 3) or (src.ndim == 3 and src.shape[2] != 3):
+        raise ValueError(
+            f"Forma de imagen no soportada para histograma: {src.shape} (esperado 2D o (H, W, 3))."
+        )
+
+    peak_ref = _infer_peak_value(src, max_value)
+    inv_peak = np.float32(1.0 / max(peak_ref, 1e-6))
+    norm = np.clip(src.astype(np.float32, copy=False) * inv_peak, np.float32(0.0), np.float32(1.0))
+
+    scale = np.float32(bins - 1)
+    total_pixels = int(norm.shape[0] * norm.shape[1])
+
+    def _hist_1d(plane: np.ndarray) -> np.ndarray:
+        idx = np.rint(plane.ravel() * scale).astype(np.int32, copy=False)
+        np.clip(idx, 0, bins - 1, out=idx)
+        return np.bincount(idx, minlength=bins).astype(np.int64, copy=False)
+
+    if norm.ndim == 3:
+        r_hist = _hist_1d(norm[:, :, 0])
+        g_hist = _hist_1d(norm[:, :, 1])
+        b_hist = _hist_1d(norm[:, :, 2])
+        lum = _to_luminance_f32(norm)
+        l_hist = _hist_1d(lum)
+        low_mask = np.max(norm, axis=2) <= np.float32(0.005)
+        high_mask = np.max(norm, axis=2) >= np.float32(0.995)
+        is_rgb = True
+    else:
+        l_hist = _hist_1d(norm)
+        r_hist = l_hist.copy()
+        g_hist = l_hist.copy()
+        b_hist = l_hist.copy()
+        low_mask = norm <= np.float32(0.005)
+        high_mask = norm >= np.float32(0.995)
+        is_rgb = False
+
+    clipped_low_pct = float(np.mean(low_mask, dtype=np.float64) * 100.0) if total_pixels > 0 else 0.0
+    clipped_high_pct = float(np.mean(high_mask, dtype=np.float64) * 100.0) if total_pixels > 0 else 0.0
+
+    return {
+        "r": r_hist,
+        "g": g_hist,
+        "b": b_hist,
+        "l": l_hist,
+        "is_rgb": is_rgb,
+        "total_pixels": total_pixels,
+        "clipped_low_pct": round(clipped_low_pct, 4),
+        "clipped_high_pct": round(clipped_high_pct, 4),
+    }
+
+
+def develop_params_to_preset_dict(
+    params: DevelopParams,
+    name: str = "",
+) -> dict[str, Any]:
+    """Serializa ``DevelopParams`` a un diccionario JSON auditable de preset de usuario."""
+    from astra_core import __version__ as astra_version
+
+    if not isinstance(params, DevelopParams):
+        raise TypeError(f"Se esperaba DevelopParams, recibido: {type(params).__name__}.")
+
+    return {
+        "schema": DEVELOP_PRESET_SCHEMA,
+        "astra_version": str(astra_version),
+        "name": str(name).strip(),
+        "parameters": {
+            "rgb_align": bool(params.rgb_align),
+            "max_rgb_shift": int(params.max_rgb_shift),
+            "auto_neutralize_color": bool(params.auto_neutralize_color),
+            "detail_strength": float(params.detail_strength),
+            "fine_scale": float(params.fine_scale),
+            "medium_scale": float(params.medium_scale),
+            "denoise_strength": float(params.denoise_strength),
+            "mineral_saturation": float(params.mineral_saturation),
+            "black_point": float(params.black_point),
+            "white_point": float(params.white_point),
+            "gamma": float(params.gamma),
+            "highlight_protection": float(params.highlight_protection),
+            "color_gains": [float(g) for g in params.color_gains],
+            "temperature": float(params.temperature),
+            "tint": float(params.tint),
+            "vibrance": float(params.vibrance),
+            "sat_red_ochre": float(params.sat_red_ochre),
+            "sat_yellow": float(params.sat_yellow),
+            "sat_blue_cyan": float(params.sat_blue_cyan),
+        },
+    }
+
+
+def develop_params_from_preset_dict(payload: dict[str, Any]) -> DevelopParams:
+    """Valida, deserializa y acota un preset JSON a ``DevelopParams``.
+
+    - Verifica ``schema == "astra_develop_preset_v1"`` y estructura ``parameters``.
+    - Ignora campos desconocidos con seguridad y aplica valores por defecto para campos ausentes.
+    - Acota todos los parámetros numéricos a su rango científico válido mediante ``clip``.
+    - Lanza ``ValueError`` descriptivo si el archivo o los tipos son inválidos.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("El preset debe ser un objeto JSON válido.")
+    schema = payload.get("schema")
+    if schema != DEVELOP_PRESET_SCHEMA:
+        raise ValueError(
+            f"Esquema de preset no soportado: {schema!r} (esperado {DEVELOP_PRESET_SCHEMA!r})."
+        )
+    raw = payload.get("parameters")
+    if not isinstance(raw, dict):
+        raise ValueError("El preset no contiene un bloque 'parameters' válido.")
+
+    defaults = DevelopParams()
+
+    def _as_bool(key: str, default: bool) -> bool:
+        val = raw.get(key, default)
+        if not isinstance(val, bool):
+            raise ValueError(f"El campo '{key}' debe ser booleano, recibido: {val!r}.")
+        return val
+
+    def _as_int(key: str, default: int, lo: int, hi: int) -> int:
+        val = raw.get(key, default)
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ValueError(f"El campo '{key}' debe ser numérico, recibido: {val!r}.")
+        if not math.isfinite(float(val)):
+            raise ValueError(f"El campo '{key}' debe ser finito, recibido: {val!r}.")
+        return int(np.clip(int(round(float(val))), lo, hi))
+
+    def _as_float(key: str, default: float, lo: float, hi: float) -> float:
+        val = raw.get(key, default)
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ValueError(f"El campo '{key}' debe ser numérico, recibido: {val!r}.")
+        fval = float(val)
+        if not math.isfinite(fval):
+            raise ValueError(f"El campo '{key}' debe ser finito, recibido: {val!r}.")
+        return float(np.clip(fval, lo, hi))
+
+    gains_raw = raw.get("color_gains", defaults.color_gains)
+    if (
+        not isinstance(gains_raw, (list, tuple))
+        or len(gains_raw) != 3
+        or any(isinstance(g, bool) or not isinstance(g, (int, float)) or not math.isfinite(float(g)) for g in gains_raw)
+    ):
+        raise ValueError(
+            f"El campo 'color_gains' debe ser una lista de 3 números finitos > 0, recibido: {gains_raw!r}."
+        )
+    gains = tuple(float(np.clip(float(g), 0.10, 10.0)) for g in gains_raw)
+
+    black_point = _as_float("black_point", defaults.black_point, 0.0, 0.25)
+    white_point = _as_float("white_point", defaults.white_point, 0.10, 1.00)
+    if white_point <= black_point + 0.01:
+        white_point = float(np.clip(black_point + 0.05, 0.10, 1.00))
+
+    return DevelopParams(
+        rgb_align=_as_bool("rgb_align", defaults.rgb_align),
+        max_rgb_shift=_as_int("max_rgb_shift", defaults.max_rgb_shift, 0, 32),
+        auto_neutralize_color=_as_bool("auto_neutralize_color", defaults.auto_neutralize_color),
+        detail_strength=_as_float("detail_strength", defaults.detail_strength, 0.0, 2.0),
+        fine_scale=_as_float("fine_scale", defaults.fine_scale, 0.0, 3.0),
+        medium_scale=_as_float("medium_scale", defaults.medium_scale, 0.0, 3.0),
+        denoise_strength=_as_float("denoise_strength", defaults.denoise_strength, 0.0, 2.0),
+        mineral_saturation=_as_float("mineral_saturation", defaults.mineral_saturation, 0.0, 6.0),
+        black_point=black_point,
+        white_point=white_point,
+        gamma=_as_float("gamma", defaults.gamma, 0.50, 2.00),
+        highlight_protection=_as_float("highlight_protection", defaults.highlight_protection, 0.0, 1.0),
+        color_gains=(gains[0], gains[1], gains[2]),
+        temperature=_as_float("temperature", defaults.temperature, -100.0, 100.0),
+        tint=_as_float("tint", defaults.tint, -100.0, 100.0),
+        vibrance=_as_float("vibrance", defaults.vibrance, -100.0, 100.0),
+        sat_red_ochre=_as_float("sat_red_ochre", defaults.sat_red_ochre, -100.0, 100.0),
+        sat_yellow=_as_float("sat_yellow", defaults.sat_yellow, -100.0, 100.0),
+        sat_blue_cyan=_as_float("sat_blue_cyan", defaults.sat_blue_cyan, -100.0, 100.0),
+    )
