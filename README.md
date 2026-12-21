@@ -9,6 +9,16 @@
 > **Versión actual:** `0.2.1` *(Superresolución multiframe Drizzle `1.5×/2.0×`, Mapas de Confianza píxel a píxel, apertura directa de apilados TIFF/FITS, neutralización física de color RAW/PIPP, niveles Punto negro/Punto blanco/Gamma, **Color avanzado** tipo Lightroom, **Histograma RGB en vivo**, **Deshacer/Rehacer**, **Presets `.json`**, Auto-revelado determinista, visor 60 FPS con modo Cortina y CI/CD en GitHub Actions)*  
 > **Repositorio:** [https://github.com/shikirato4/ASTRA](https://github.com/shikirato4/ASTRA) · **Licencia:** MIT ([LICENSE](LICENSE))
 
+## Quick Start (English)
+
+Free, open-source (MIT) deterministic lunar & planetary `.SER` stacker and real-time processor for Windows (and Linux from source) — pure classical math, no generative AI.
+
+- **Download (`v0.2.1`):** [Release v0.2.1](https://github.com/shikirato4/ASTRA/releases/tag/v0.2.1) · [ASTRA-0.2.1-win64.exe](https://github.com/shikirato4/ASTRA/releases/download/v0.2.1/ASTRA-0.2.1-win64.exe) · [SHA256SUMS.txt](https://github.com/shikirato4/ASTRA/releases/download/v0.2.1/SHA256SUMS.txt) (`SHA-256`: `0a71c007c5b97f9d94ea3f4210fbe4178fb39222b634cd4ac8aae65832fcce55`)
+- **Windows SmartScreen:** the standalone `.exe` is unsigned (no commercial certificate), so click **`More info`** → **`Run anyway`** on first launch.
+- **Bug reports & feedback:** [open a GitHub Issue](https://github.com/shikirato4/ASTRA/issues/new/choose) and attach a screenshot plus the generated `.provenance.json` file.
+
+---
+
 ![ASTRA — Apilado Multipunto + Revelado Luna Mineral](docs/assets/astra_v01_develop.png)
 
 ![ASTRA — Comparación Antes / Después (Wavelets Máximo detalle)](docs/assets/astra_v01_preview.png)
