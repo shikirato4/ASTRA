@@ -7,6 +7,19 @@ from astra_core.io.export import (
     normalize_channel_order_to_rgb,
     validate_derived_output_path,
 )
+from astra_core.io.fits_sequence import (
+    SUPPORTED_FITS_EXTENSIONS,
+    FitsFilterGroup,
+    FitsFrameHeader,
+    FitsHeaderError,
+    FitsSequenceError,
+    FitsSequenceScan,
+    iter_fits_frames,
+    normalize_filter_name,
+    read_fits_frame,
+    read_fits_header,
+    scan_fits_directory,
+)
 from astra_core.io.load import (
     SUPPORTED_STACKED_EXTENSIONS,
     LoadedStackedImage,
@@ -28,9 +41,15 @@ from astra_core.io.ser import (
 
 __all__ = [
     "EndianMode",
+    "FitsFilterGroup",
+    "FitsFrameHeader",
+    "FitsHeaderError",
+    "FitsSequenceError",
+    "FitsSequenceScan",
     "LoadedStackedImage",
     "SER_FILE_ID",
     "SER_HEADER_SIZE",
+    "SUPPORTED_FITS_EXTENSIONS",
     "SUPPORTED_STACKED_EXTENSIONS",
     "SerColorId",
     "SerError",
@@ -42,8 +61,13 @@ __all__ = [
     "export_fits",
     "export_png",
     "export_tiff",
+    "iter_fits_frames",
     "load_stacked_image",
     "normalize_channel_order_to_rgb",
+    "normalize_filter_name",
+    "read_fits_frame",
+    "read_fits_header",
+    "scan_fits_directory",
     "ser_ticks_to_datetime",
     "validate_derived_output_path",
 ]
